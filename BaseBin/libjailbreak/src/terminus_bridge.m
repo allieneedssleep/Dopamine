@@ -4,8 +4,85 @@
 #import "primitives.h"
 #import "primitives_IOSurface.h"
 #import "translation.h"
+#import <dispatch/dispatch.h>
 #import <stdlib.h>
 #import <stdio.h>
+
+static const uint64_t kTerminusLaunchdBulkRefreshSeconds = 20ULL * 60ULL;
+
+static dispatch_source_t gTerminusLaunchdBulkTimer = nil;
+static BOOL gTerminusLaunchdBulkPausedByApp = NO;
+static BOOL gTerminusLaunchdBulkStopped = NO;
+
+static NSRecursiveLock *TerminusBulkLifecycleLock(void)
+{
+	static NSRecursiveLock *lock = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		lock = [NSRecursiveLock new];
+	});
+	return lock;
+}
+
+static int TerminusBeginBulkSessionLocked(void)
+{
+	if (!krw_is_ready()) return KRWStatusNotReady;
+	return krw_kread_bulk_session_begin();
+}
+
+static int TerminusEndBulkSessionLocked(void)
+{
+	if (!krw_is_ready()) return KRWStatusOK;
+	return krw_kread_bulk_session_end();
+}
+
+static void TerminusCancelLaunchdRefreshTimerLocked(void)
+{
+	if (gTerminusLaunchdBulkTimer) {
+		dispatch_source_cancel(gTerminusLaunchdBulkTimer);
+		gTerminusLaunchdBulkTimer = nil;
+	}
+}
+
+static void TerminusScheduleLaunchdRefreshTimerLocked(uint64_t delaySeconds)
+{
+	TerminusCancelLaunchdRefreshTimerLocked();
+
+	dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+	uint64_t interval = kTerminusLaunchdBulkRefreshSeconds * NSEC_PER_SEC;
+	dispatch_source_set_timer(timer,
+		dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySeconds * NSEC_PER_SEC)),
+		interval, 30ULL * NSEC_PER_SEC);
+	dispatch_source_set_event_handler(timer, ^{
+		NSRecursiveLock *lock = TerminusBulkLifecycleLock();
+		[lock lock];
+		@try {
+			if (gTerminusLaunchdBulkPausedByApp || gTerminusLaunchdBulkStopped) return;
+			int endStatus = TerminusEndBulkSessionLocked();
+			if (endStatus != KRWStatusOK) {
+				// Do not open a new session on top of an incomplete restore.
+				fprintf(stderr,
+					"[Terminus] launchd bulk session refresh teardown failed (%d): %s\n",
+					endStatus, terminus_last_error());
+				return;
+			}
+			int status = TerminusBeginBulkSessionLocked();
+			if (status != KRWStatusOK) {
+				fprintf(stderr,
+					"[Terminus] launchd bulk session refresh failed (%d): %s\n",
+					status, terminus_last_error());
+				// Retry shortly instead of leaving launchd on the sealed path
+				// for a full refresh interval.
+				TerminusScheduleLaunchdRefreshTimerLocked(30);
+			}
+		} @finally {
+			[lock unlock];
+		}
+	});
+	gTerminusLaunchdBulkTimer = timer;
+	dispatch_resume(timer);
+}
 
 int terminus_init_for_launchd(uint64_t slide)
 {
@@ -35,6 +112,14 @@ int terminus_init_for_launchd(uint64_t slide)
 	gSystemInfo.jailbreakInfo.usesTerminusDirect = 1;
 	libjailbreak_translation_init();
 	libjailbreak_IOSurface_primitives_init();
+
+	int bulkStatus = terminus_begin_launchd_bulk_session();
+	if (bulkStatus != KRWStatusOK) {
+		fprintf(stderr,
+			"[Terminus] launchd bulk session unavailable (%d): %s\n",
+			bulkStatus, terminus_last_error());
+	}
+
 	return 0;
 }
 
@@ -43,4 +128,63 @@ const char *terminus_last_error(void)
 	NSString *error = krw_last_error();
 	const char *utf8 = error.UTF8String;
 	return utf8 ?: "";
+}
+
+int terminus_begin_bulk_session(void)
+{
+	NSRecursiveLock *lock = TerminusBulkLifecycleLock();
+	[lock lock];
+	@try {
+		return TerminusBeginBulkSessionLocked();
+	} @finally {
+		[lock unlock];
+	}
+}
+
+int terminus_begin_launchd_bulk_session(void)
+{
+	NSRecursiveLock *lock = TerminusBulkLifecycleLock();
+	[lock lock];
+	@try {
+		gTerminusLaunchdBulkPausedByApp = NO;
+		gTerminusLaunchdBulkStopped = NO;
+		int status = TerminusBeginBulkSessionLocked();
+		if (status == KRWStatusOK) {
+			TerminusScheduleLaunchdRefreshTimerLocked(kTerminusLaunchdBulkRefreshSeconds);
+		}
+		return status;
+	} @finally {
+		[lock unlock];
+	}
+}
+
+int terminus_end_bulk_session(void)
+{
+	NSRecursiveLock *lock = TerminusBulkLifecycleLock();
+	[lock lock];
+	@try {
+		gTerminusLaunchdBulkStopped = YES;
+		TerminusCancelLaunchdRefreshTimerLocked();
+		return TerminusEndBulkSessionLocked();
+	} @finally {
+		[lock unlock];
+	}
+}
+
+int terminus_pause_launchd_bulk_session(void)
+{
+	NSRecursiveLock *lock = TerminusBulkLifecycleLock();
+	[lock lock];
+	@try {
+		gTerminusLaunchdBulkPausedByApp = YES;
+		TerminusCancelLaunchdRefreshTimerLocked();
+		return TerminusEndBulkSessionLocked();
+	} @finally {
+		[lock unlock];
+	}
+}
+
+int terminus_resume_launchd_bulk_session(void)
+{
+	return terminus_begin_launchd_bulk_session();
 }

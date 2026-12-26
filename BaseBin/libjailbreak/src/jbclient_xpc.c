@@ -537,3 +537,25 @@ int jbclient_dopamine_drop_root(void)
 	}
 	return -1;
 }
+
+int jbclient_dopamine_terminus_bulk_pause(void)
+{
+	xpc_object_t xreply = jbserver_xpc_send(JBS_DOMAIN_DOPAMINE, JBS_DOPAMINE_TERMINUS_BULK_PAUSE, NULL);
+	if (xreply) {
+		int64_t result = xpc_dictionary_get_int64(xreply, "result");
+		xpc_release(xreply);
+		return (int)result;
+	}
+	return -1;
+}
+
+int jbclient_dopamine_terminus_bulk_resume(void)
+{
+	xpc_object_t xreply = jbserver_xpc_send(JBS_DOMAIN_DOPAMINE, JBS_DOPAMINE_TERMINUS_BULK_RESUME, NULL);
+	if (xreply) {
+		int64_t result = xpc_dictionary_get_int64(xreply, "result");
+		xpc_release(xreply);
+		return (int)result;
+	}
+	return -1;
+}

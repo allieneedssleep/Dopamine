@@ -11,4 +11,22 @@ int terminus_init_for_launchd(uint64_t slide);
 // Returns the last Terminus error as a UTF-8 string (never NULL).
 const char *terminus_last_error(void);
 
+// Opens the acknowledged Terminus bulk read/write session in the calling
+// process. Only one process may own this session at a time.
+int terminus_begin_bulk_session(void);
+
+// Opens the bulk session for launchd and schedules renewal before Terminus's
+// 30 minute session bound.
+int terminus_begin_launchd_bulk_session(void);
+
+// Closes the bulk session in the calling process and cancels any scheduled
+// launchd renewal. Returns 0 on success.
+int terminus_end_bulk_session(void);
+
+// Hands the kernel bulk session between launchd and the Dopamine app. These
+// run in the launchd jbserver: pause releases launchd's session, resume opens
+// a fresh launchd session with renewal enabled.
+int terminus_pause_launchd_bulk_session(void);
+int terminus_resume_launchd_bulk_session(void);
+
 #endif

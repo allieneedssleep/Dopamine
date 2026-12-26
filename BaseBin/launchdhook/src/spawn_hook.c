@@ -4,6 +4,7 @@
 #include "crashreporter.h"
 #include "update.h"
 #include <libjailbreak/util.h>
+#include <libjailbreak/terminus_bridge.h>
 #include <substrate.h>
 #include <mach-o/dyld.h>
 #include <sys/param.h>
@@ -116,6 +117,10 @@ int __posix_spawn_hook(pid_t *restrict pid, const char *restrict path,
 				}
 				unsetenv("STAGED_JAILBREAK_UPDATE");
 			}
+
+			// Release launchd's bulk Terminus session before the kernel survives
+			// into the userspace reboot; the next launchd will open its own.
+			terminus_end_bulk_session();
 
 			// Always use environ instead of envp, as boomerang_stashPrimitives calls setenv
 			// setenv / unsetenv can sometimes cause environ to get reallocated

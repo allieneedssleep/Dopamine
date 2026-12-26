@@ -3,6 +3,7 @@
 
 #include <libjailbreak/codesign.h>
 #include <libjailbreak/libjailbreak.h>
+#include <libjailbreak/terminus_bridge.h>
 #include <libproc.h>
 
 static char *read_file_to_string(const char *path) {
@@ -108,6 +109,16 @@ int dopamine_drop_root(audit_token_t *processToken)
 	return 1;
 }
 
+static int dopamine_terminus_bulk_pause(void)
+{
+	return terminus_pause_launchd_bulk_session() == 0 ? 0 : 1;
+}
+
+static int dopamine_terminus_bulk_resume(void)
+{
+	return terminus_resume_launchd_bulk_session() == 0 ? 0 : 1;
+}
+
 struct jbserver_domain gDopamineDomain = {
 	.permissionHandler = dopamine_domain_allowed,
 	.actions = {
@@ -132,6 +143,20 @@ struct jbserver_domain gDopamineDomain = {
 			.handler = dopamine_drop_root,
 			.args = (jbserver_arg[]){
 				{ .name = "caller-token", .type = JBS_TYPE_CALLER_TOKEN, .out = false },
+				{ 0 },
+			},
+		},
+		// JBS_DOPAMINE_TERMINUS_BULK_PAUSE
+		{
+			.handler = dopamine_terminus_bulk_pause,
+			.args = (jbserver_arg[]){
+				{ 0 },
+			},
+		},
+		// JBS_DOPAMINE_TERMINUS_BULK_RESUME
+		{
+			.handler = dopamine_terminus_bulk_resume,
+			.args = (jbserver_arg[]){
 				{ 0 },
 			},
 		},

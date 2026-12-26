@@ -26,6 +26,7 @@
 #import <libjailbreak/trustcache.h>
 #import <libjailbreak/trustcache_fs.h>
 #import <libjailbreak/jbserver_boomerang.h>
+#import <libjailbreak/terminus_bridge.h>
 #import <libjailbreak/signatures.h>
 #import <libjailbreak/jbclient_xpc.h>
 #import <libjailbreak/jbclient_mach.h>
@@ -64,7 +65,72 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     JBErrorCodeFailedDuplicateApps           = -14,
 };
 
+@interface DOJailbreaker ()
+@property(nonatomic) BOOL appBulkSessionActive;
+@property(nonatomic) BOOL appPausedLaunchdBulk;
+- (int)acquireAppBulkSession;
+- (void)releaseAppBulkSessionAndResumeLaunchd;
+- (void)runWithErrorInternal:(NSError **)errOut didRemoveJailbreak:(BOOL*)didRemove showLogs:(BOOL *)showLogs;
+@end
+
 @implementation DOJailbreaker
+
+- (int)acquireAppBulkSession
+{
+    if (self.appBulkSessionActive) return 0;
+
+    // Only one process can safely own the kernel bulk session. Once launchd has
+    // its Terminus session, ask it to release the session before the app opens
+    // one.
+    if ([[DOEnvironmentManager sharedManager] isJailbroken]) {
+        int pauseResult = -1;
+        for (int attempt = 0; attempt < 20 && pauseResult == -1; attempt++) {
+            pauseResult = jbclient_dopamine_terminus_bulk_pause();
+            if (pauseResult == -1) usleep(100 * 1000);
+        }
+        if (pauseResult == 0) {
+            self.appPausedLaunchdBulk = YES;
+        }
+        else {
+            NSLog(@"[Terminus] launchd failed to release its bulk session (%d)", pauseResult);
+            return -1;
+        }
+    }
+
+    int status = terminus_begin_bulk_session();
+    if (status != 0) {
+        NSLog(@"[Terminus] bulk session begin failed (%d): %s", status, terminus_last_error());
+        if (self.appPausedLaunchdBulk) {
+            jbclient_dopamine_terminus_bulk_resume();
+            self.appPausedLaunchdBulk = NO;
+        }
+        return status;
+    }
+    self.appBulkSessionActive = YES;
+    return 0;
+}
+
+- (void)releaseAppBulkSessionAndResumeLaunchd
+{
+    if (self.appBulkSessionActive) {
+        int endStatus = terminus_end_bulk_session();
+        self.appBulkSessionActive = NO;
+        if (endStatus != 0) {
+            NSLog(@"[Terminus] bulk session end failed (%d): %s", endStatus, terminus_last_error());
+            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Terminus fast session restore failed (%d)", endStatus] debug:NO];
+            // Do not open a new launchd session on top of a failed restore.
+            self.appPausedLaunchdBulk = NO;
+        }
+    }
+    if (self.appPausedLaunchdBulk) {
+        int resumeResult = jbclient_dopamine_terminus_bulk_resume();
+        if (resumeResult != 0) {
+            NSLog(@"[Terminus] failed to resume launchd bulk session (%d)", resumeResult);
+            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Terminus fast session unavailable for launchd (%d)", resumeResult] debug:NO];
+        }
+        self.appPausedLaunchdBulk = NO;
+    }
+}
 
 - (NSError *)gatherSystemInformation
 {
@@ -237,6 +303,14 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 {
     if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
         // launchd gets direct kread/kwrite from its own Terminus session.
+        // Use the fast acknowledged session in the app while it owns the
+        // kernel bulk cache during exploitation and userland setup.
+        int bulkStatus = [self acquireAppBulkSession];
+        if (bulkStatus != 0) {
+            NSString *message = [NSString stringWithFormat:@"Terminus fast session unavailable (%d): %s", bulkStatus, terminus_last_error()];
+            NSLog(@"[Terminus] %@", message);
+            [[DOUIManager sharedInstance] sendLog:message debug:NO];
+        }
         return nil;
     }
 
@@ -448,6 +522,10 @@ void *boomerang_server(struct boomerang_info *info)
         }
     } while (!WIFEXITED(status) && !WIFSIGNALED(status));
 
+    // Hand the single kernel bulk session to launchd before its hook loads;
+    // launchd opens its own session during Terminus initialization.
+    [self releaseAppBulkSessionAndResumeLaunchd];
+
     // Inject launchdhook.dylib into launchd via opainject
     int r = exec_cmd(JBROOT_PATH("/basebin/opainject"), "1", JBROOT_PATH("/basebin/launchdhook.dylib"), NULL);
     if (r != 0) {
@@ -457,6 +535,17 @@ void *boomerang_server(struct boomerang_info *info)
     // Wait for everything to finish
     dispatch_semaphore_wait(info.boomerangDone, DISPATCH_TIME_FOREVER);
     mach_port_deallocate(mach_task_self(), serverPort);
+
+    // launchd sends the done message before it finishes installing its hooks,
+    // so wait until its jbserver answers before the app starts using it.
+    BOOL serverReady = NO;
+    for (int attempt = 0; attempt < 600 && !serverReady; attempt++) {
+        serverReady = jbclient_dopamine_is_jailbroken(NULL);
+        if (!serverReady) usleep(50 * 1000);
+    }
+    if (!serverReady) {
+        NSLog(@"[Terminus] launchd jbserver did not become ready after injection");
+    }
 
     return nil;
 }
@@ -486,8 +575,18 @@ void *boomerang_server(struct boomerang_info *info)
     r = trustcache_file_build_from_cdhashes(cdhashes, cdhashesCount, &dyldTCFile);
     free(cdhashes);
     if (r == 0) {
-        int r = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
-        if (r != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to upload dyld trustcache: %d", r]}];
+        int sessionStatus = [self acquireAppBulkSession];
+        if (sessionStatus != 0) {
+            free(dyldTCFile);
+            return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Terminus fast session unavailable for dyld trustcache (%d)", sessionStatus]}];
+        }
+        int uploadResult = 1;
+        @try {
+            uploadResult = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
+        } @finally {
+            [self releaseAppBulkSessionAndResumeLaunchd];
+        }
+        if (uploadResult != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to upload dyld trustcache: %d", uploadResult]}];
         free(dyldTCFile);
     }
     else {
@@ -594,24 +693,38 @@ void *boomerang_server(struct boomerang_info *info)
 - (NSError *)cleanUpPostExploitation
 {
     if (@available(iOS 17.0, *)) {
-        uint64_t proc = proc_self();
-        uint64_t ucred = proc_ucred(proc);
+        [self acquireAppBulkSession];
+        @try {
+            uint64_t proc = proc_self();
+            uint64_t ucred = proc_ucred(proc);
 
-        // Get uid 0
-        kwrite32(ucred + koffsetof(ucred, svuid), 501);
-        kwrite32(ucred + koffsetof(ucred, ruid), 501);
-        kwrite32(ucred + koffsetof(ucred, uid), 501);
-        
-        // Get gid 0
-        kwrite32(ucred + koffsetof(ucred, rgid), 501);
-        kwrite32(ucred + koffsetof(ucred, svgid), 501);
-        kwrite32(ucred + koffsetof(ucred, groups), 501);
+            // Get uid 0
+            kwrite32(ucred + koffsetof(ucred, svuid), 501);
+            kwrite32(ucred + koffsetof(ucred, ruid), 501);
+            kwrite32(ucred + koffsetof(ucred, uid), 501);
+
+            // Get gid 0
+            kwrite32(ucred + koffsetof(ucred, rgid), 501);
+            kwrite32(ucred + koffsetof(ucred, svgid), 501);
+            kwrite32(ucred + koffsetof(ucred, groups), 501);
+        } @finally {
+            [self releaseAppBulkSessionAndResumeLaunchd];
+        }
     }
 
     return nil;
 }
 
 - (void)runWithError:(NSError **)errOut didRemoveJailbreak:(BOOL*)didRemove showLogs:(BOOL *)showLogs
+{
+    @try {
+        [self runWithErrorInternal:errOut didRemoveJailbreak:didRemove showLogs:showLogs];
+    } @finally {
+        [self releaseAppBulkSessionAndResumeLaunchd];
+    }
+}
+
+- (void)runWithErrorInternal:(NSError **)errOut didRemoveJailbreak:(BOOL*)didRemove showLogs:(BOOL *)showLogs
 {
     BOOL removeJailbreakEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"removeJailbreakEnabled" fallback:NO];
     BOOL tweaksEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"tweakInjectionEnabled" fallback:YES];

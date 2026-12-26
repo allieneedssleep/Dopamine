@@ -44,5 +44,7 @@ int jbclient_boomerang_done(void);
 bool jbclient_dopamine_is_jailbroken(char **version);
 int jbclient_dopamine_get_root(void);
 int jbclient_dopamine_drop_root(void);
+int jbclient_dopamine_terminus_bulk_pause(void);
+int jbclient_dopamine_terminus_bulk_resume(void);
 
 #endif

@@ -6,9 +6,86 @@
 #include "codesign.h"
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
+
+static _Atomic uint64_t gLowPidProcCache[2];
+
+static pid_t NewestProcessPid(void)
+{
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+	size_t size = 0;
+	if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size < sizeof(struct kinfo_proc)) return 0;
+	struct kinfo_proc *procs = malloc(size);
+	if (!procs) return 0;
+	if (sysctl(mib, 4, procs, &size, NULL, 0) != 0) {
+		free(procs);
+		return 0;
+	}
+	size_t count = size / sizeof(struct kinfo_proc);
+	pid_t newest = 0;
+	for (size_t i = 0; i < count; i++) {
+		pid_t pid = procs[i].kp_proc.p_pid;
+		if (pid > newest) newest = pid;
+	}
+	free(procs);
+	return newest;
+}
+
+static uint64_t proc_find_low_pid(pid_t pidToFind)
+{
+	// XNU inserts new processes at the head of allproc, so the newest process
+	// is near the head while pid 0 and pid 1 sit near the tail. Find the newest
+	// process first, then walk parent pointers up to the requested low pid.
+	pid_t newestPid = NewestProcessPid();
+	if (newestPid <= 1) return 0;
+
+	uint64_t proc = 0;
+	uint64_t cursor = ksymbol(allproc);
+	for (int i = 0; i < 128; i++) {
+		uint64_t next = kread_ptr(cursor + koffsetof(proc, list_next));
+		if (!next) break;
+		pid_t pid = kread32(next + koffsetof(proc, pid));
+		if (pid == newestPid) {
+			proc = next;
+			break;
+		}
+		cursor = next;
+	}
+	if (!proc) return 0;
+
+	uint64_t found = 0;
+	for (int depth = 0; depth < 16 && proc; depth++) {
+		pid_t pid = kread32(proc + koffsetof(proc, pid));
+		if (pid == 0) {
+			// Walking up from pid 1 also finds the kernel proc (pid 0).
+			atomic_store_explicit(&gLowPidProcCache[0], proc, memory_order_release);
+			if (pidToFind == 0) found = proc;
+			break;
+		}
+		if (pid == 1) {
+			atomic_store_explicit(&gLowPidProcCache[1], proc, memory_order_release);
+			if (pidToFind == 1) found = proc;
+		}
+		uint64_t parent = kread_ptr(proc + koffsetof(proc, pptr));
+		if (!parent || parent == proc) break;
+		proc = parent;
+	}
+	return found;
+}
 
 uint64_t proc_find(pid_t pidToFind)
 {
+	if (pidToFind == 0 || pidToFind == 1) {
+		uint64_t cached = atomic_load_explicit(&gLowPidProcCache[pidToFind], memory_order_acquire);
+		if (cached) return cached;
+		uint64_t fastProc = proc_find_low_pid(pidToFind);
+		if (fastProc) {
+			atomic_store_explicit(&gLowPidProcCache[pidToFind], fastProc, memory_order_release);
+			return fastProc;
+		}
+	}
+
 	__block uint64_t foundProc = 0;
 	// This sucks a bit due to us not being able to take locks
 	// If we don't find anything, just repeat 5 times
@@ -21,6 +98,9 @@ uint64_t proc_find(pid_t pidToFind)
 				*stop = true;
 			}
 		});
+	}
+	if (foundProc && (pidToFind == 0 || pidToFind == 1)) {
+		atomic_store_explicit(&gLowPidProcCache[pidToFind], foundProc, memory_order_release);
 	}
 	return foundProc;
 }
