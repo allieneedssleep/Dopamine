@@ -195,6 +195,12 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     if ([kernelExploit load] != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load kernel exploit: %s", dlerror()]}];
     if ([kernelExploit run] != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to exploit kernel"}];
     
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        // Terminus cannot build a physical R/W primitive on SPTM devices.
+        // Instead, launchd initializes Terminus itself using the slide below.
+        gSystemInfo.jailbreakInfo.usesTerminusDirect = 1;
+    }
+
     jbinfo_initialize_boot_constants();
     libjailbreak_translation_init();
     libjailbreak_IOSurface_primitives_init();
@@ -229,6 +235,11 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (NSError *)buildPhysRWPrimitive
 {
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        // launchd gets direct kread/kwrite from its own Terminus session.
+        return nil;
+    }
+
     int r = -1;
     if (device_supports_physrw_pte()) {
         r = libjailbreak_physrw_pte_init(false, 0);
@@ -246,7 +257,9 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 {
     int r = [[DOExploitManager sharedManager] cleanUpExploits];
     if (r != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedCleanup userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to cleanup exploits: %d", r]}];
-    IOSurface_map_cleanup();
+    if (![[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        IOSurface_map_cleanup();
+    }
     return nil;
 }
 
@@ -373,8 +386,36 @@ void *boomerang_server(struct boomerang_info *info)
     return NULL;
 }
 
+- (NSError *)installTerminusTemplatesForLaunchd
+{
+    if (![[DOEnvironmentManager sharedManager] isTerminusDirectMode]) return nil;
+
+    NSString *frameworkPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Frameworks/Terminus.framework"];
+    NSBundle *terminusBundle = [NSBundle bundleWithPath:frameworkPath];
+    if (!terminusBundle) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Failed to find Terminus resources"}];
+    }
+
+    NSString *destinationPath = JBROOT_PATH(@"/basebin/terminus");
+    NSError *error = nil;
+    [[NSFileManager defaultManager] createDirectoryAtPath:destinationPath withIntermediateDirectories:YES attributes:nil error:&error];
+    if (error) return error;
+
+    for (NSURL *resourceURL in [terminusBundle URLsForResourcesWithExtension:@"hwx" subdirectory:nil]) {
+        NSString *destinationFile = [destinationPath stringByAppendingPathComponent:resourceURL.lastPathComponent];
+        [[NSFileManager defaultManager] removeItemAtPath:destinationFile error:nil];
+        if (![[NSFileManager defaultManager] copyItemAtURL:resourceURL toURL:[NSURL fileURLWithPath:destinationFile] error:&error]) {
+            return error;
+        }
+    }
+    return nil;
+}
+
 - (NSError *)injectLaunchdHook
 {
+    NSError *templateError = [self installTerminusTemplatesForLaunchd];
+    if (templateError) return templateError;
+
     // Host a boomerang server that will be used by launchdhook to get the jailbreak primitives from this app
     mach_port_t serverPort = MACH_PORT_NULL;
     mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &serverPort);

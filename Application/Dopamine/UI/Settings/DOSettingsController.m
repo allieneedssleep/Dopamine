@@ -216,7 +216,13 @@
 
                     PSSpecifier *pplBypassSpecifier = [PSSpecifier preferenceSpecifierNamed:DOLocalizedString(pplBypassName) target:self set:defSetter get:expGetter detail:nil cell:PSLinkListCell edit:nil];
                     [pplBypassSpecifier setProperty:@YES forKey:@"enabled"];
-                    [pplBypassSpecifier setProperty:exploitManager.preferredPPLBypass.identifier forKey:@"default"];
+                    DOExploit *preferredPPLBypass = exploitManager.preferredPPLBypass;
+                    if (!preferredPPLBypass) {
+                        [pplBypassSpecifier setProperty:@"none" forKey:@"default"];
+                    }
+                    else {
+                        [pplBypassSpecifier setProperty:preferredPPLBypass.identifier forKey:@"default"];
+                    }
                     pplBypassSpecifier.detailControllerClass = [DOPSExploitListItemsController class];
                     [pplBypassSpecifier setProperty:@"availablePPLBypassIdentifiers" forKey:@"valuesDataSource"];
                     [pplBypassSpecifier setProperty:@"availablePPLBypassNames" forKey:@"titlesDataSource"];

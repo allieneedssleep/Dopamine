@@ -72,6 +72,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)isPACBypassRequired;
 - (BOOL)isPPLBypassRequired;
+- (BOOL)isTerminusExploitSelected;
+- (BOOL)isTerminusDirectMode;
 
 - (NSError *)prepareBootstrap;
 - (NSError *)finalizeBootstrap;

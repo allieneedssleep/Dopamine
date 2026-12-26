@@ -247,6 +247,10 @@ extern char **environ;
     size_t cpuFamilySize = sizeof(cpuFamily);
     sysctlbyname("hw.cpufamily", &cpuFamily, &cpuFamilySize, NULL, 0);
     
+    if (cpuFamily == CPUFAMILY_ARM_TUPAI || cpuFamily == CPUFAMILY_ARM_TAHITI) {
+        return @"iOS 27.2 beta 4 (24B5110a, Terminus)";
+    }
+
     if ([self isArm64e]) {
         if (cpuFamily == CPUFAMILY_ARM_VORTEX_TEMPEST || cpuFamily == CPUFAMILY_ARM_LIGHTNING_THUNDER) {
             return @"iOS 15.0 - 18.7.1, 26.0 - 26.0.1 (A12/A13, PPL)";
@@ -770,9 +774,23 @@ extern char **environ;
     return YES;
 }
 
+- (BOOL)isTerminusExploitSelected
+{
+    DOExploit *kernelExploit = [DOExploitManager sharedManager].selectedKernelExploit;
+    return [kernelExploit.identifier isEqualToString:@"com.0xjohnny.Terminus"] ||
+           [kernelExploit.identifier hasPrefix:@"com.0xjohnny.Terminus."];
+}
+
+- (BOOL)isTerminusDirectMode
+{
+    return [self isSPTM] && [self isTerminusExploitSelected];
+}
+
 - (BOOL)isPPLBypassRequired
 {
-    return [self isArm64e];
+    if (![self isArm64e]) return NO;
+    if ([self isTerminusDirectMode]) return NO;
+    return YES;
 }
 
 - (BOOL)isSupported

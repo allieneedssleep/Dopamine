@@ -3,7 +3,9 @@
 #include "physrw.h"
 #include "physrw_pte.h"
 #include "primitives_IOSurface.h"
+#include "terminus_bridge.h"
 #include "info.h"
+#include <unistd.h>
 #include "translation.h"
 #include "util.h"
 #include "kcall_Fugu14.h"
@@ -18,6 +20,16 @@ int jbclient_initialize_primitives_internal(bool physrwPTE)
 	if (jbclient_root_get_sysinfo(&xSystemInfo) == 0) {
 		SYSTEM_INFO_DESERIALIZE(xSystemInfo);
 		xpc_release(xSystemInfo);
+		if (jbinfo(usesTerminusDirect)) {
+			if (getpid() == 1) {
+				int r = terminus_init_for_launchd(kconstant(slide));
+				return r == 0 ? 0 : -1;
+			}
+			// Helper processes (boomerang) only relay the serialized system
+			// info to the next launchd. The next launchd runs Terminus itself,
+			// so no physical R/W page-table handoff is needed.
+			return 0;
+		}
 		uint64_t asidPtr = 0;
 		if (jbclient_root_get_physrw(physrwPTE, &asidPtr) == 0) {
 			if (physrwPTE) {

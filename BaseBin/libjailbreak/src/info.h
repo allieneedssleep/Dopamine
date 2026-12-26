@@ -41,6 +41,8 @@ struct system_info {
 
 	struct {
 		uint64_t usesPACBypass;
+		uint64_t usesTerminus;
+		uint64_t usesTerminusDirect;
 		char *rootPath;
 		char *appIdentifier;
 	} jailbreakInfo;
@@ -409,6 +411,8 @@ extern struct system_info gSystemInfo;
 
 #define JAILBREAK_INFO_ITERATE(ctx, iterator) \
 	iterator(ctx, jailbreakInfo.usesPACBypass); \
+	iterator(ctx, jailbreakInfo.usesTerminus); \
+	iterator(ctx, jailbreakInfo.usesTerminusDirect); \
 	iterator(ctx, jailbreakInfo.rootPath); \
 	iterator(ctx, jailbreakInfo.appIdentifier);
 
