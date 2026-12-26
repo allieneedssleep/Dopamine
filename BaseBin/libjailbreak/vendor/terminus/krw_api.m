@@ -634,6 +634,20 @@ void krw_set_suppress_logging(BOOL suppress) {
     }
 }
 
+void krw_progress_mark(const char *label) {
+    if (!label || !*label) return;
+    NSRecursiveLock *lock = GlobalLock();
+    [lock lock];
+    @try {
+        if (gContext) {
+            NSString *text = [NSString stringWithUTF8String:label];
+            if (text.length) [gContext progressMark:text];
+        }
+    } @finally {
+        [lock unlock];
+    }
+}
+
 BOOL krw_is_ready(void) {
     NSRecursiveLock *lock = GlobalLock();
     [lock lock];

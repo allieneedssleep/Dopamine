@@ -29,4 +29,9 @@ int terminus_end_bulk_session(void);
 int terminus_pause_launchd_bulk_session(void);
 int terminus_resume_launchd_bulk_session(void);
 
+// Writes one timestamped progress line to the Terminus report file right
+// away. It also works while Terminus logging is suppressed and while the
+// bulk session is open. Empty labels are ignored.
+void terminus_progress_mark(const char *label);
+
 #endif

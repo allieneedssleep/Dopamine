@@ -100,6 +100,10 @@ FOUNDATION_EXPORT NSString *krw_last_error(void);
 /// When enabled, Terminus skips its report file logging and verbose API events.
 /// Can be called before krw_init; the setting is applied when init creates the context.
 FOUNDATION_EXPORT void krw_set_suppress_logging(BOOL suppress);
+/// Writes one timestamped progress line to the report file immediately.
+/// This works while logging is suppressed and while the bulk session runs.
+/// The label is a UTF-8 string; empty labels are ignored.
+FOUNDATION_EXPORT void krw_progress_mark(const char *label);
 FOUNDATION_EXPORT int krw_run_probe(void);
 /// Bounded read/write/restore regression for the acknowledged bulk backend.
 FOUNDATION_EXPORT int krw_run_bulk_probe(void);

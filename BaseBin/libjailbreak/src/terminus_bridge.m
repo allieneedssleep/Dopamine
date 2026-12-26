@@ -28,6 +28,7 @@ static NSRecursiveLock *TerminusBulkLifecycleLock(void)
 typedef BOOL (*TerminusReadyFunction)(void);
 typedef int (*TerminusBulkFunction)(void);
 typedef NSString *(*TerminusErrorFunction)(void);
+typedef void (*TerminusMarkFunction)(const char *);
 
 // The Dopamine app runs the exploit from Terminus.framework, which carries its
 // own KRW context. libjailbreak's copy is only initialized in launchd, so fall
@@ -177,6 +178,20 @@ const char *terminus_last_error(void)
 	}
 	const char *utf8 = error.UTF8String;
 	return utf8 ?: "";
+}
+
+void terminus_progress_mark(const char *label)
+{
+	if (!label || !*label) return;
+	if (krw_is_ready()) {
+		krw_progress_mark(label);
+		return;
+	}
+	void *handle = TerminusFrameworkHandle();
+	if (handle) {
+		TerminusMarkFunction mark = (TerminusMarkFunction)dlsym(handle, "krw_progress_mark");
+		if (mark) mark(label);
+	}
 }
 
 int terminus_begin_bulk_session(void)

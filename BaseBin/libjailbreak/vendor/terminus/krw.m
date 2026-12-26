@@ -1155,6 +1155,18 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     }
 }
 
+- (void)progressMark:(NSString *)line {
+    // Durable progress mark: bypasses logging suppression and buffered
+    // logging so the report file shows the last completed step if the kernel
+    // stops next. Keep the entry in the transcript so a later full flush does
+    // not drop it.
+    NSString *entry = [NSString stringWithFormat:@"%@  %@",
+        Timestamp(), line ?: @""];
+    [_transcript addObject:entry];
+    DurableAppendLine(self.reportURL,
+                      [entry stringByAppendingString:@"\n"]);
+}
+
 - (BOOL)flushTranscriptDurably {
     NSString *text = [[_transcript componentsJoinedByString:@"\n"]
         stringByAppendingString:@"\n"];
