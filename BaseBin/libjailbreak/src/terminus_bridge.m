@@ -5,6 +5,7 @@
 #import "primitives_IOSurface.h"
 #import "translation.h"
 #import <dispatch/dispatch.h>
+#import <dlfcn.h>
 #import <stdlib.h>
 #import <stdio.h>
 
@@ -24,16 +25,51 @@ static NSRecursiveLock *TerminusBulkLifecycleLock(void)
 	return lock;
 }
 
+typedef BOOL (*TerminusReadyFunction)(void);
+typedef int (*TerminusBulkFunction)(void);
+typedef NSString *(*TerminusErrorFunction)(void);
+
+// The Dopamine app runs the exploit from Terminus.framework, which carries its
+// own KRW context. libjailbreak's copy is only initialized in launchd, so fall
+// back to the framework's copy when the local context is not ready.
+static void *TerminusFrameworkHandle(void)
+{
+	static void *handle = NULL;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		NSString *frameworksPath = [NSBundle mainBundle].privateFrameworksPath;
+		if (frameworksPath) {
+			NSString *path = [frameworksPath stringByAppendingPathComponent:@"Terminus.framework/Terminus"];
+			handle = dlopen(path.fileSystemRepresentation, RTLD_NOW);
+		}
+	});
+	return handle;
+}
+
 static int TerminusBeginBulkSessionLocked(void)
 {
-	if (!krw_is_ready()) return KRWStatusNotReady;
-	return krw_kread_bulk_session_begin();
+	if (krw_is_ready()) return krw_kread_bulk_session_begin();
+
+	void *handle = TerminusFrameworkHandle();
+	if (handle) {
+		TerminusReadyFunction ready = (TerminusReadyFunction)dlsym(handle, "krw_is_ready");
+		TerminusBulkFunction begin = (TerminusBulkFunction)dlsym(handle, "krw_kread_bulk_session_begin");
+		if (ready && begin && ready()) return begin();
+	}
+	return KRWStatusNotReady;
 }
 
 static int TerminusEndBulkSessionLocked(void)
 {
-	if (!krw_is_ready()) return KRWStatusOK;
-	return krw_kread_bulk_session_end();
+	if (krw_is_ready()) return krw_kread_bulk_session_end();
+
+	void *handle = TerminusFrameworkHandle();
+	if (handle) {
+		TerminusReadyFunction ready = (TerminusReadyFunction)dlsym(handle, "krw_is_ready");
+		TerminusBulkFunction end = (TerminusBulkFunction)dlsym(handle, "krw_kread_bulk_session_end");
+		if (ready && end && ready()) return end();
+	}
+	return KRWStatusOK;
 }
 
 static void TerminusCancelLaunchdRefreshTimerLocked(void)
@@ -125,7 +161,20 @@ int terminus_init_for_launchd(uint64_t slide)
 
 const char *terminus_last_error(void)
 {
-	NSString *error = krw_last_error();
+	NSString *error = nil;
+	if (krw_is_ready()) {
+		error = krw_last_error();
+	}
+	else {
+		void *handle = TerminusFrameworkHandle();
+		if (handle) {
+			TerminusReadyFunction ready = (TerminusReadyFunction)dlsym(handle, "krw_is_ready");
+			TerminusErrorFunction lastError = (TerminusErrorFunction)dlsym(handle, "krw_last_error");
+			if (ready && lastError && ready()) {
+				error = lastError();
+			}
+		}
+	}
 	const char *utf8 = error.UTF8String;
 	return utf8 ?: "";
 }

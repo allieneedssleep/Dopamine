@@ -77,6 +77,7 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (int)acquireAppBulkSession
 {
+    if (![[DOEnvironmentManager sharedManager] isTerminusDirectMode]) return 0;
     if (self.appBulkSessionActive) return 0;
 
     // Only one process can safely own the kernel bulk session. Once launchd has
@@ -112,6 +113,7 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (void)releaseAppBulkSessionAndResumeLaunchd
 {
+    if (![[DOEnvironmentManager sharedManager] isTerminusDirectMode]) return;
     if (self.appBulkSessionActive) {
         int endStatus = terminus_end_bulk_session();
         self.appBulkSessionActive = NO;
@@ -265,6 +267,14 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
         // Terminus cannot build a physical R/W primitive on SPTM devices.
         // Instead, launchd initializes Terminus itself using the slide below.
         gSystemInfo.jailbreakInfo.usesTerminusDirect = 1;
+        // Open the fast bulk session in the exploit's Terminus framework now,
+        // so boot constants and translation setup do not use sealed reads.
+        int bulkStatus = [self acquireAppBulkSession];
+        if (bulkStatus != 0) {
+            NSString *message = [NSString stringWithFormat:@"Terminus fast session unavailable (%d): %s", bulkStatus, terminus_last_error()];
+            NSLog(@"[Terminus] %@", message);
+            [[DOUIManager sharedInstance] sendLog:message debug:NO];
+        }
     }
 
     jbinfo_initialize_boot_constants();
@@ -339,8 +349,12 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (NSError *)elevatePrivileges
 {
+    NSTimeInterval elevateStart = NSProcessInfo.processInfo.systemUptime;
     uint64_t proc = proc_self();
     uint64_t ucred = proc_ucred(proc);
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        fprintf(stderr, "[Terminus] elevate: proc=0x%llx ucred=0x%llx (%.2fs)\n", proc, ucred, NSProcessInfo.processInfo.systemUptime - elevateStart);
+    }
     
     // Get uid 0
     kwrite32(proc + koffsetof(proc, svuid), 0);
@@ -361,6 +375,9 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
         kwrite32(proc + koffsetof(proc, flag), flag);
     }
     
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        fprintf(stderr, "[Terminus] elevate: uid=%d gid=%d (%.2fs)\n", getuid(), getgid(), NSProcessInfo.processInfo.systemUptime - elevateStart);
+    }
     if (getuid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, uid still %d", getuid()]}];
     if (getgid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, gid still %d", getgid()]}];
     
@@ -370,6 +387,9 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     NSError *error = nil;
     [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/var" error:&error];
     if (error) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedUnsandbox userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to unsandbox, /var does not seem accessible (%s)", error.description.UTF8String]}];
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        fprintf(stderr, "[Terminus] elevate: unsandboxed (%.2fs)\n", NSProcessInfo.processInfo.systemUptime - elevateStart);
+    }
     setenv("HOME", "/var/root", true);
     setenv("CFFIXED_USER_HOME", "/var/root", true);
     setenv("TMPDIR", "/var/tmp", true);
@@ -400,6 +420,9 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     uint32_t csflags;
     csops(getpid(), CS_OPS_STATUS, &csflags, sizeof(csflags));
     if (!(csflags & CS_PLATFORM_BINARY)) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedPlatformize userInfo:@{NSLocalizedDescriptionKey:@"Failed to get CS_PLATFORM_BINARY"}];
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        fprintf(stderr, "[Terminus] elevate: platformized (%.2fs)\n", NSProcessInfo.processInfo.systemUptime - elevateStart);
+    }
     
     return nil;
 }
