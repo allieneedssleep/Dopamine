@@ -73,6 +73,14 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 - (void)runWithErrorInternal:(NSError **)errOut didRemoveJailbreak:(BOOL*)didRemove showLogs:(BOOL *)showLogs;
 @end
 
+static BOOL gTerminusBulkSessionVerified = NO;
+
+static BOOL TerminusCheckedRead(uint64_t address, void *output, size_t size)
+{
+    if (!address || !output || size == 0) return NO;
+    return kreadbuf(address, output, size) == 0;
+}
+
 @implementation DOJailbreaker
 
 - (int)acquireAppBulkSession
@@ -98,6 +106,13 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
         }
     }
 
+    BOOL firstAppSession = !gTerminusBulkSessionVerified;
+    uint64_t sealedPhysSize = 0;
+    uint64_t physSizeSymbol = ksymbol(gPhysSize);
+    if (firstAppSession && physSizeSymbol) {
+        TerminusCheckedRead(physSizeSymbol, &sealedPhysSize, sizeof(sealedPhysSize));
+    }
+
     int status = terminus_begin_bulk_session();
     if (status != 0) {
         NSLog(@"[Terminus] bulk session begin failed (%d): %s", status, terminus_last_error());
@@ -108,6 +123,49 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
         return status;
     }
     self.appBulkSessionActive = YES;
+
+    if (firstAppSession) {
+        // Prove that the fast cache returns real kernel memory before any
+        // kernel write uses it. A frozen cache on an unvalidated profile can
+        // return stale bytes, which would turn kernel writes into garbage
+        // targets.
+        uint64_t bulkPhysSize = 0;
+        uint64_t firstProc = 0;
+        uint32_t firstPid = 0;
+        uint32_t selfPid = 0;
+        uint64_t allproc = ksymbol(allproc);
+        BOOL physSizeOK = physSizeSymbol != 0 &&
+            TerminusCheckedRead(physSizeSymbol, &bulkPhysSize, sizeof(bulkPhysSize)) &&
+            bulkPhysSize != 0 && (sealedPhysSize == 0 || bulkPhysSize == sealedPhysSize);
+        if (allproc) TerminusCheckedRead(allproc, &firstProc, sizeof(firstProc));
+        firstProc = UNSIGN_PTR(firstProc);
+        if (firstProc) TerminusCheckedRead(firstProc + koffsetof(proc, pid), &firstPid, sizeof(firstPid));
+        uint64_t selfProc = proc_self();
+        if (selfProc) TerminusCheckedRead(selfProc + koffsetof(proc, pid), &selfPid, sizeof(selfPid));
+        BOOL sessionOK = physSizeOK && firstProc != 0 && firstPid > 1 && firstPid < 1000000 &&
+            selfProc != 0 && selfPid == (uint32_t)getpid();
+        NSString *checkLog = [NSString stringWithFormat:
+            @"Terminus: fast session check ok=%d phys=0x%llx/0x%llx first=0x%llx pid=%u self=0x%llx pid=%u/%d",
+            sessionOK, sealedPhysSize, bulkPhysSize, firstProc, firstPid,
+            selfProc, selfPid, getpid()];
+        NSLog(@"[Terminus] %@", checkLog);
+        [[DOUIManager sharedInstance] sendLog:checkLog debug:NO];
+        if (!sessionOK) {
+            int endStatus = terminus_end_bulk_session();
+            self.appBulkSessionActive = NO;
+            if (self.appPausedLaunchdBulk) {
+                jbclient_dopamine_terminus_bulk_resume();
+                self.appPausedLaunchdBulk = NO;
+            }
+            NSString *message = [NSString stringWithFormat:
+                @"Terminus fast session self-test failed (phys=0x%llx/0x%llx first=0x%llx pid=%u self=0x%llx pid=%u end=%d)",
+                sealedPhysSize, bulkPhysSize, firstProc, firstPid, selfProc, selfPid, endStatus];
+            NSLog(@"[Terminus] %@", message);
+            [[DOUIManager sharedInstance] sendLog:message debug:NO];
+            return -98;
+        }
+        gTerminusBulkSessionVerified = YES;
+    }
     return 0;
 }
 
@@ -350,23 +408,47 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 - (NSError *)elevatePrivileges
 {
     NSTimeInterval elevateStart = NSProcessInfo.processInfo.systemUptime;
+    BOOL terminusDirect = [[DOEnvironmentManager sharedManager] isTerminusDirectMode];
     uint64_t proc = proc_self();
     uint64_t ucred = proc_ucred(proc);
-    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
-        fprintf(stderr, "[Terminus] elevate: proc=0x%llx ucred=0x%llx (%.2fs)\n", proc, ucred, NSProcessInfo.processInfo.systemUptime - elevateStart);
+    if (terminusDirect) {
+        // Refuse to write anything unless the self pointers and the reads
+        // behind them are consistent with this process.
+        uint32_t procPid = 0;
+        uint32_t credUid = 0;
+        uint64_t procRo = 0;
+        BOOL sane = proc != 0 && ucred != 0 &&
+            TerminusCheckedRead(proc + koffsetof(proc, pid), &procPid, sizeof(procPid)) &&
+            procPid == (uint32_t)getpid() &&
+            TerminusCheckedRead(ucred + koffsetof(ucred, uid), &credUid, sizeof(credUid)) &&
+            credUid == (uint32_t)getuid() &&
+            TerminusCheckedRead(proc + koffsetof(proc, proc_ro), &procRo, sizeof(procRo)) &&
+            procRo != 0;
+        NSString *line = [NSString stringWithFormat:
+            @"Terminus: elevate proc=0x%llx ucred=0x%llx pid=%u/%d uid=%u/%d (%.2fs)",
+            proc, ucred, procPid, getpid(), credUid, getuid(),
+            NSProcessInfo.processInfo.systemUptime - elevateStart];
+        NSLog(@"[Terminus] %@", line);
+        [[DOUIManager sharedInstance] sendLog:line debug:NO];
+        if (!sane) {
+            NSString *message = [NSString stringWithFormat:
+                @"Terminus: kernel self-check failed, not elevating (proc=0x%llx ucred=0x%llx pid=%u uid=%u)",
+                proc, ucred, procPid, credUid];
+            return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey: message}];
+        }
     }
     
     // Get uid 0
-    kwrite32(proc + koffsetof(proc, svuid), 0);
-    kwrite32(ucred + koffsetof(ucred, svuid), 0);
-    kwrite32(ucred + koffsetof(ucred, ruid), 0);
-    kwrite32(ucred + koffsetof(ucred, uid), 0);
+    int wr0 = kwrite32(proc + koffsetof(proc, svuid), 0);
+    int wr1 = kwrite32(ucred + koffsetof(ucred, svuid), 0);
+    int wr2 = kwrite32(ucred + koffsetof(ucred, ruid), 0);
+    int wr3 = kwrite32(ucred + koffsetof(ucred, uid), 0);
     
     // Get gid 0
-    kwrite32(proc + koffsetof(proc, svgid), 0);
-    kwrite32(ucred + koffsetof(ucred, rgid), 0);
-    kwrite32(ucred + koffsetof(ucred, svgid), 0);
-    kwrite32(ucred + koffsetof(ucred, groups), 0);
+    int wr4 = kwrite32(proc + koffsetof(proc, svgid), 0);
+    int wr5 = kwrite32(ucred + koffsetof(ucred, rgid), 0);
+    int wr6 = kwrite32(ucred + koffsetof(ucred, svgid), 0);
+    int wr7 = kwrite32(ucred + koffsetof(ucred, groups), 0);
     
     // Add P_SUGID
     uint32_t flag = kread32(proc + koffsetof(proc, flag));
@@ -375,20 +457,50 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
         kwrite32(proc + koffsetof(proc, flag), flag);
     }
     
-    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
-        fprintf(stderr, "[Terminus] elevate: uid=%d gid=%d (%.2fs)\n", getuid(), getgid(), NSProcessInfo.processInfo.systemUptime - elevateStart);
+    if (terminusDirect) {
+        int wr[8] = { wr0, wr1, wr2, wr3, wr4, wr5, wr6, wr7 };
+        for (int i = 0; i < 8; i++) {
+            if (wr[i] != 0) {
+                NSString *message = [NSString stringWithFormat:
+                    @"Terminus: elevate write[%d] failed (%d): %s",
+                    i, wr[i], terminus_last_error()];
+                NSLog(@"[Terminus] %@", message);
+                return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey: message}];
+            }
+        }
+        uint32_t memUid = 0;
+        uint32_t memGid = 0;
+        BOOL readUid = TerminusCheckedRead(ucred + koffsetof(ucred, uid), &memUid, sizeof(memUid));
+        BOOL readGid = TerminusCheckedRead(ucred + koffsetof(ucred, rgid), &memGid, sizeof(memGid));
+        NSString *line = [NSString stringWithFormat:
+            @"Terminus: elevate ids uid=%d gid=%d mem_uid=%d mem_gid=%d (%.2fs)",
+            getuid(), getgid(), readUid ? (int)memUid : -1, readGid ? (int)memGid : -1,
+            NSProcessInfo.processInfo.systemUptime - elevateStart];
+        NSLog(@"[Terminus] %@", line);
+        [[DOUIManager sharedInstance] sendLog:line debug:NO];
     }
     if (getuid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, uid still %d", getuid()]}];
     if (getgid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, gid still %d", getgid()]}];
     
     // Unsandbox
     uint64_t label = kread_ptr(ucred + koffsetof(ucred, label));
+    if (terminusDirect) {
+        NSString *line = [NSString stringWithFormat:@"Terminus: elevate unsandboxing label=0x%llx (%.2fs)",
+            label, NSProcessInfo.processInfo.systemUptime - elevateStart];
+        NSLog(@"[Terminus] %@", line);
+        [[DOUIManager sharedInstance] sendLog:line debug:NO];
+        if (!label) {
+            return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedUnsandbox userInfo:@{NSLocalizedDescriptionKey: @"Terminus: failed to read sandbox label"}];
+        }
+    }
     mac_label_set(label, 1, -1);
     NSError *error = nil;
     [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/var" error:&error];
     if (error) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedUnsandbox userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to unsandbox, /var does not seem accessible (%s)", error.description.UTF8String]}];
-    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
-        fprintf(stderr, "[Terminus] elevate: unsandboxed (%.2fs)\n", NSProcessInfo.processInfo.systemUptime - elevateStart);
+    if (terminusDirect) {
+        NSString *line = [NSString stringWithFormat:@"Terminus: elevate unsandboxed (%.2fs)", NSProcessInfo.processInfo.systemUptime - elevateStart];
+        NSLog(@"[Terminus] %@", line);
+        [[DOUIManager sharedInstance] sendLog:line debug:NO];
     }
     setenv("HOME", "/var/root", true);
     setenv("CFFIXED_USER_HOME", "/var/root", true);
@@ -416,12 +528,17 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
     *pain = strdup("/var/tmp");*/
     
     // Get CS_PLATFORM_BINARY
+    if (terminusDirect) {
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Terminus: elevate platformizing (%.2fs)", NSProcessInfo.processInfo.systemUptime - elevateStart] debug:NO];
+    }
     proc_csflags_set(proc, CS_PLATFORM_BINARY);
     uint32_t csflags;
     csops(getpid(), CS_OPS_STATUS, &csflags, sizeof(csflags));
     if (!(csflags & CS_PLATFORM_BINARY)) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedPlatformize userInfo:@{NSLocalizedDescriptionKey:@"Failed to get CS_PLATFORM_BINARY"}];
-    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
-        fprintf(stderr, "[Terminus] elevate: platformized (%.2fs)\n", NSProcessInfo.processInfo.systemUptime - elevateStart);
+    if (terminusDirect) {
+        NSString *line = [NSString stringWithFormat:@"Terminus: elevate platformized (%.2fs)", NSProcessInfo.processInfo.systemUptime - elevateStart];
+        NSLog(@"[Terminus] %@", line);
+        [[DOUIManager sharedInstance] sendLog:line debug:NO];
     }
     
     return nil;
@@ -436,6 +553,7 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 
 - (NSError *)ensureDevModeEnabled
 {
+    BOOL terminusDirect = [[DOEnvironmentManager sharedManager] isTerminusDirectMode];
     if (@available(iOS 16.0, *)) {
         uint64_t developer_mode_storage = 0;
         if (ksymbol(developer_mode_enabled)) {
@@ -445,8 +563,23 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
             developer_mode_storage = ksymbol_txm(txm_developer_mode_storage);
         }
 
+        if (terminusDirect) {
+            NSString *line = [NSString stringWithFormat:
+                @"Terminus: devmode storage=0x%llx ksymbol=0x%llx txm=0x%llx txmSlide=0x%llx sptmSlide=0x%llx",
+                developer_mode_storage, ksymbol(developer_mode_enabled),
+                ksymbol_txm(txm_developer_mode_storage),
+                gSystemInfo.kernelConstant.txmSlide,
+                gSystemInfo.kernelConstant.sptmSlide];
+            NSLog(@"[Terminus] %@", line);
+            [[DOUIManager sharedInstance] sendLog:line debug:NO];
+        }
         if (developer_mode_storage) {
-            kwrite8(developer_mode_storage, 1);
+            int devModeWrite = kwrite8(developer_mode_storage, 1);
+            if (terminusDirect) {
+                NSString *line = [NSString stringWithFormat:@"Terminus: devmode write=%d", devModeWrite];
+                NSLog(@"[Terminus] %@", line);
+                [[DOUIManager sharedInstance] sendLog:line debug:NO];
+            }
         }
     }
     return nil;
@@ -794,6 +927,9 @@ void *boomerang_server(struct boomerang_info *info)
         [self cleanUpPostExploitation];
         return;
     }
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        [[DOUIManager sharedInstance] sendLog:@"Terminus: system apps shown" debug:NO];
+    }
     *errOut = [self ensureDevModeEnabled];
     if (*errOut) {
         [self cleanUpPostExploitation];
@@ -805,6 +941,9 @@ void *boomerang_server(struct boomerang_info *info)
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
+    }
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        [[DOUIManager sharedInstance] sendLog:@"Terminus: jailbreak root ready" debug:NO];
     }
     
     *errOut = [[DOEnvironmentManager sharedManager] prepareBootstrap];

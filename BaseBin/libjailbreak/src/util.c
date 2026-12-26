@@ -73,8 +73,14 @@ bool host_is_arm64e(void)
 void proc_iterate(void (^itBlock)(uint64_t, bool*))
 {
 	uint64_t proc = ksymbol(allproc);
-	while((proc = kread_ptr(proc + koffsetof(proc, list_next))))
+	while(proc)
 	{
+		// Stop on a failed read instead of continuing with the value kread64
+		// leaves behind when the primitive returns an error.
+		uint64_t next = 0;
+		if (kreadbuf(proc + koffsetof(proc, list_next), &next, sizeof(next)) != 0) return;
+		if (!next) return;
+		proc = UNSIGN_PTR(next);
 		bool stop = false;
 		itBlock(proc, &stop);
 		if(stop) return;
