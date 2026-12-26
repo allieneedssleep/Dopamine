@@ -363,6 +363,13 @@ static BOOL DurableWriteData(NSURL *url, NSData *data) {
     return ok;
 }
 
+// launchd sets these when it must write its Terminus marks into the report
+// file that the app's Terminus Framework Log reads.
+static BOOL KRWReportAppendMode(void) {
+    const char *append = getenv("KRW_REPORT_APPEND");
+    return append && append[0] && strcmp(append, "0") != 0;
+}
+
 static NSString *SHA256(NSData *data) {
     if (!data || data.length > UINT32_MAX) return @"";
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -977,13 +984,17 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             containsObject:@"--kaslr-only"];
         _suppressLogging = NO;
         if (!_kaslrOnly) {
-            DurableResetFile(self.reportURL);
-            DurableResetFile([self relayArtifactURL:@"krw-relay-before.bin"]);
-            DurableResetFile([self relayArtifactURL:@"krw-relay-after.bin"]);
-            DurableResetFile([self relayArtifactURL:@"krw-relay-restored.bin"]);
-            DurableResetFile([self relayArtifactURL:@"krw-exact6-before.bin"]);
-            DurableResetFile([self relayArtifactURL:@"krw-exact6-after.bin"]);
-            DurableResetFile([self relayArtifactURL:@"krw-exact6-restored.bin"]);
+            // Launchd opens a second KRWContext on the app's report file; keep
+            // the app transcript and append launchd's session to it.
+            if (!KRWReportAppendMode()) {
+                DurableResetFile(self.reportURL);
+                DurableResetFile([self relayArtifactURL:@"krw-relay-before.bin"]);
+                DurableResetFile([self relayArtifactURL:@"krw-relay-after.bin"]);
+                DurableResetFile([self relayArtifactURL:@"krw-relay-restored.bin"]);
+                DurableResetFile([self relayArtifactURL:@"krw-exact6-before.bin"]);
+                DurableResetFile([self relayArtifactURL:@"krw-exact6-after.bin"]);
+                DurableResetFile([self relayArtifactURL:@"krw-exact6-restored.bin"]);
+            }
             [self emit:[NSString stringWithFormat:@"SESSION_START id=%@", _runID]];
         }
     }
@@ -1032,6 +1043,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 }
 
 - (NSURL *)reportURL {
+    const char *reportPath = getenv("KRW_REPORT_PATH");
+    if (reportPath && reportPath[0]) {
+        return [NSURL fileURLWithPath:[NSString stringWithUTF8String:reportPath]];
+    }
     NSURL *documents = [[[NSFileManager defaultManager]
         URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask]
         firstObject];
@@ -1170,6 +1185,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 - (BOOL)flushTranscriptDurably {
     NSString *text = [[_transcript componentsJoinedByString:@"\n"]
         stringByAppendingString:@"\n"];
+    if (KRWReportAppendMode()) {
+        return DurableAppendLine(self.reportURL, text);
+    }
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
     return data && DurableWriteData(self.reportURL, data);
 }

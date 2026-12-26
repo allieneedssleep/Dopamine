@@ -1,4 +1,5 @@
 #include "jbclient_xpc.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include "physrw.h"
 #include "physrw_pte.h"
@@ -22,7 +23,19 @@ int jbclient_initialize_primitives_internal(bool physrwPTE)
 		xpc_release(xSystemInfo);
 		if (jbinfo(usesTerminusDirect)) {
 			if (getpid() == 1) {
+				// Boot constants arrive through SYSTEM_INFO_DESERIALIZE above.
+				char mark[256];
+				snprintf(mark, sizeof(mark),
+					"LAUNCHD boot constants base=0x%llx virt=0x%llx phys=0x%llx size=0x%llx ttep=0x%llx slide=0x%llx",
+					(unsigned long long)kconstant(base),
+					(unsigned long long)kconstant(virtBase),
+					(unsigned long long)kconstant(physBase),
+					(unsigned long long)kconstant(physSize),
+					(unsigned long long)kconstant(cpuTTEP),
+					(unsigned long long)kconstant(slide));
+				terminus_progress_mark(mark);
 				int r = terminus_init_for_launchd(kconstant(slide));
+				if (r != 0) terminus_progress_mark("LAUNCHD init failed");
 				return r == 0 ? 0 : -1;
 			}
 			// Helper processes (boomerang) only relay the serialized system

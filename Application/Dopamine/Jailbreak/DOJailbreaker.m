@@ -481,29 +481,40 @@ static BOOL TerminusCheckedRead(uint64_t address, void *output, size_t size)
         }
     }
     
+    // Keep the exact write order, but mark each write first so a stop inside
+    // this batch shows which target the kernel refused.
+    uint64_t idTargets[8] = {
+        proc + koffsetof(proc, svuid),
+        ucred + koffsetof(ucred, svuid),
+        ucred + koffsetof(ucred, ruid),
+        ucred + koffsetof(ucred, uid),
+        proc + koffsetof(proc, svgid),
+        ucred + koffsetof(ucred, rgid),
+        ucred + koffsetof(ucred, svgid),
+        ucred + koffsetof(ucred, groups),
+    };
+    int wr[8] = {0};
     if (terminusDirect) TerminusProgress(@"APP elevate write ids begin");
-    // Get uid 0
-    int wr0 = kwrite32(proc + koffsetof(proc, svuid), 0);
-    int wr1 = kwrite32(ucred + koffsetof(ucred, svuid), 0);
-    int wr2 = kwrite32(ucred + koffsetof(ucred, ruid), 0);
-    int wr3 = kwrite32(ucred + koffsetof(ucred, uid), 0);
-    
-    // Get gid 0
-    int wr4 = kwrite32(proc + koffsetof(proc, svgid), 0);
-    int wr5 = kwrite32(ucred + koffsetof(ucred, rgid), 0);
-    int wr6 = kwrite32(ucred + koffsetof(ucred, svgid), 0);
-    int wr7 = kwrite32(ucred + koffsetof(ucred, groups), 0);
+    for (int i = 0; i < 8; i++) {
+        if (terminusDirect) TerminusProgress([NSString stringWithFormat:
+            @"APP elevate write[%d] begin target=0x%llx", i, idTargets[i]]);
+        wr[i] = kwrite32(idTargets[i], 0);
+        if (terminusDirect) TerminusProgress([NSString stringWithFormat:
+            @"APP elevate write[%d] done status=%d", i, wr[i]]);
+    }
     
     // Add P_SUGID
+    if (terminusDirect) TerminusProgress(@"APP elevate flag begin");
     uint32_t flag = kread32(proc + koffsetof(proc, flag));
     if ((flag & P_SUGID) != 0) {
         flag &= P_SUGID;
         kwrite32(proc + koffsetof(proc, flag), flag);
     }
+    if (terminusDirect) TerminusProgress([NSString stringWithFormat:
+        @"APP elevate flag done value=0x%x", flag]);
     
     if (terminusDirect) {
         TerminusProgress(@"APP elevate write ids done");
-        int wr[8] = { wr0, wr1, wr2, wr3, wr4, wr5, wr6, wr7 };
         for (int i = 0; i < 8; i++) {
             if (wr[i] != 0) {
                 TerminusProgress([NSString stringWithFormat:
@@ -700,6 +711,19 @@ void *boomerang_server(struct boomerang_info *info)
         if (![[NSFileManager defaultManager] copyItemAtURL:resourceURL toURL:[NSURL fileURLWithPath:destinationFile] error:&error]) {
             return error;
         }
+    }
+
+    // Publish this app's Terminus report file so launchd's own KRWContext appends
+    // its startup marks to the same file that Settings -> Terminus Framework Log
+    // reads.
+    NSArray<NSString *> *documentPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *reportPath = documentPaths.count ? [documentPaths.firstObject stringByAppendingPathComponent:@"krw-probe.txt"] : nil;
+    if (!reportPath.length) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Failed to resolve Terminus report path"}];
+    }
+    NSString *markerPath = [destinationPath stringByAppendingPathComponent:@"report-path"];
+    if (![[reportPath dataUsingEncoding:NSUTF8StringEncoding] writeToFile:markerPath atomically:YES]) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to write Terminus report path marker at %@", markerPath]}];
     }
     return nil;
 }

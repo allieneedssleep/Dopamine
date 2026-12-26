@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <libjailbreak/libjailbreak.h>
+#import <libjailbreak/terminus_bridge.h>
 #import <libjailbreak/util.h>
 #import <libjailbreak/kernel.h>
 #import <libjailbreak/display.h>
@@ -98,6 +99,8 @@ __attribute__((constructor)) static void initializer(void)
 		}
 	}
 
+	terminus_progress_mark("LAUNCHD hook initializer begin");
+
 	// If we performed a jbupdate before the userspace reboot, these vars will be set
 	// In that case, we want to run finalizers
 	const char *jbupdatePrevVersion = getenv("JBUPDATE_PREV_VERSION");
@@ -139,6 +142,8 @@ __attribute__((constructor)) static void initializer(void)
 		abort_with_reason(7, 1, msg, 0);
 		return;
 	}
+
+	terminus_progress_mark("LAUNCHD hook primitives recovered");
 
 	if (jbupdatePrevVersion && jbupdateNewVersion) {
 		jbupdate_finalize_stage2(jbupdatePrevVersion, jbupdateNewVersion);

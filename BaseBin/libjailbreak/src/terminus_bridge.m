@@ -4,10 +4,15 @@
 #import "primitives.h"
 #import "primitives_IOSurface.h"
 #import "translation.h"
+#import "jbroot.h"
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
+#import <errno.h>
+#import <fcntl.h>
 #import <stdlib.h>
 #import <stdio.h>
+#import <string.h>
+#import <unistd.h>
 
 static const uint64_t kTerminusLaunchdBulkRefreshSeconds = 20ULL * 60ULL;
 
@@ -45,6 +50,88 @@ static void *TerminusFrameworkHandle(void)
 		}
 	});
 	return handle;
+}
+
+static NSString *TerminusTimestamp(void)
+{
+	static NSISO8601DateFormatter *formatter = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		formatter = [NSISO8601DateFormatter new];
+		formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime |
+		                          NSISO8601DateFormatWithFractionalSeconds;
+		formatter.timeZone = NSTimeZone.localTimeZone;
+	});
+	return [formatter stringFromDate:NSDate.date];
+}
+
+// The app stores its krw-probe.txt path in <jbroot>/basebin/terminus/report-path
+// before it injects launchdhook. Launchd uses that path so its Terminus marks
+// land in the same file that the app's Terminus Framework Log reads.
+static NSString *TerminusReportPathFromMarker(void)
+{
+	const char *jbroot = get_jbroot();
+	if (!jbroot || !jbroot[0]) return nil;
+	NSString *marker = [NSString stringWithFormat:
+		@"%s/basebin/terminus/report-path", jbroot];
+	NSString *text = [NSString stringWithContentsOfFile:marker
+	                                           encoding:NSUTF8StringEncoding
+	                                              error:nil];
+	text = [text stringByTrimmingCharactersInSet:
+		NSCharacterSet.whitespaceAndNewlineCharacterSet];
+	return text.length ? text : nil;
+}
+
+static NSString *TerminusReportPath(void)
+{
+	const char *overridePath = getenv("KRW_REPORT_PATH");
+	if (overridePath && overridePath[0]) {
+		return [NSString stringWithUTF8String:overridePath];
+	}
+	NSString *markerPath = TerminusReportPathFromMarker();
+	if (markerPath) return markerPath;
+	NSURL *documents = [[[NSFileManager defaultManager]
+		URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask]
+		firstObject];
+	return documents ?
+		[documents URLByAppendingPathComponent:@"krw-probe.txt"].path : nil;
+}
+
+static void TerminusApplyLaunchdReportPath(void)
+{
+	const char *overridePath = getenv("KRW_REPORT_PATH");
+	if (overridePath && overridePath[0]) return;
+	NSString *path = TerminusReportPathFromMarker();
+	if (!path) return;
+	setenv("KRW_REPORT_PATH", path.fileSystemRepresentation, 1);
+	setenv("KRW_REPORT_APPEND", "1", 1);
+}
+
+// Direct file fallback for launchd before (or without) a ready KRW context.
+// Mirrors the KRWContext progress mark format so the log stays uniform.
+static void TerminusAppendReportLine(NSString *label)
+{
+	NSString *path = TerminusReportPath();
+	if (!path.length || !label.length) return;
+	NSString *entry = [NSString stringWithFormat:@"%@  %@\n",
+		TerminusTimestamp(), label];
+	NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
+	if (!data.length) return;
+	int fd = open(path.fileSystemRepresentation,
+	              O_WRONLY | O_CREAT | O_APPEND, 0600);
+	if (fd < 0) return;
+	const uint8_t *cursor = data.bytes;
+	size_t remaining = data.length;
+	while (remaining != 0) {
+		ssize_t written = write(fd, cursor, remaining);
+		if (written < 0 && errno == EINTR) continue;
+		if (written <= 0) break;
+		cursor += written;
+		remaining -= (size_t)written;
+	}
+	fsync(fd);
+	fcntl(fd, F_FULLFSYNC, 0);
+	close(fd);
 }
 
 static int TerminusBeginBulkSessionLocked(void)
@@ -125,6 +212,15 @@ int terminus_init_for_launchd(uint64_t slide)
 {
 	if (slide == 0) return KRWStatusInvalidArgument;
 
+	// Point launchd's own KRWContext at the app's report file before krw_init
+	// creates it, and keep appending so the app log is not truncated.
+	TerminusApplyLaunchdReportPath();
+
+	char mark[160];
+	snprintf(mark, sizeof(mark), "LAUNCHD krw_init begin slide=0x%llx",
+		(unsigned long long)slide);
+	terminus_progress_mark(mark);
+
 	int r = KRWStatusOK;
 	if (!krw_is_ready()) {
 		char seed[32];
@@ -139,7 +235,12 @@ int terminus_init_for_launchd(uint64_t slide)
 		unsetenv("KRW_REQUIRE_SEED");
 	}
 
-	if (r != KRWStatusOK) return r;
+	if (r != KRWStatusOK) {
+		snprintf(mark, sizeof(mark), "LAUNCHD krw_init failed status=%d", r);
+		terminus_progress_mark(mark);
+		return r;
+	}
+	terminus_progress_mark("LAUNCHD krw_init done");
 
 	gPrimitives.kreadbuf = krw_kreadbuf;
 	gPrimitives.kwritebuf = krw_kwritebuf;
@@ -147,8 +248,11 @@ int terminus_init_for_launchd(uint64_t slide)
 	gSystemInfo.kernelConstant.slide = slide;
 	gSystemInfo.jailbreakInfo.usesTerminus = 1;
 	gSystemInfo.jailbreakInfo.usesTerminusDirect = 1;
+
+	terminus_progress_mark("LAUNCHD translation init begin");
 	libjailbreak_translation_init();
 	libjailbreak_IOSurface_primitives_init();
+	terminus_progress_mark("LAUNCHD translation init done");
 
 	int bulkStatus = terminus_begin_launchd_bulk_session();
 	if (bulkStatus != KRWStatusOK) {
@@ -157,6 +261,7 @@ int terminus_init_for_launchd(uint64_t slide)
 			bulkStatus, terminus_last_error());
 	}
 
+	terminus_progress_mark("LAUNCHD init done");
 	return 0;
 }
 
@@ -189,8 +294,15 @@ void terminus_progress_mark(const char *label)
 	}
 	void *handle = TerminusFrameworkHandle();
 	if (handle) {
+		TerminusReadyFunction ready = (TerminusReadyFunction)dlsym(handle, "krw_is_ready");
 		TerminusMarkFunction mark = (TerminusMarkFunction)dlsym(handle, "krw_progress_mark");
-		if (mark) mark(label);
+		if (ready && mark && ready()) {
+			mark(label);
+			return;
+		}
+	}
+	@autoreleasepool {
+		TerminusAppendReportLine([NSString stringWithUTF8String:label]);
 	}
 }
 
@@ -210,9 +322,14 @@ int terminus_begin_launchd_bulk_session(void)
 	NSRecursiveLock *lock = TerminusBulkLifecycleLock();
 	[lock lock];
 	@try {
+		terminus_progress_mark("LAUNCHD bulk session begin");
 		gTerminusLaunchdBulkPausedByApp = NO;
 		gTerminusLaunchdBulkStopped = NO;
 		int status = TerminusBeginBulkSessionLocked();
+		char mark[96];
+		snprintf(mark, sizeof(mark), "LAUNCHD bulk session %s status=%d",
+			status == KRWStatusOK ? "done" : "failed", status);
+		terminus_progress_mark(mark);
 		if (status == KRWStatusOK) {
 			TerminusScheduleLaunchdRefreshTimerLocked(kTerminusLaunchdBulkRefreshSeconds);
 		}
@@ -240,9 +357,14 @@ int terminus_pause_launchd_bulk_session(void)
 	NSRecursiveLock *lock = TerminusBulkLifecycleLock();
 	[lock lock];
 	@try {
+		terminus_progress_mark("LAUNCHD bulk session pause begin");
 		gTerminusLaunchdBulkPausedByApp = YES;
 		TerminusCancelLaunchdRefreshTimerLocked();
-		return TerminusEndBulkSessionLocked();
+		int status = TerminusEndBulkSessionLocked();
+		char mark[96];
+		snprintf(mark, sizeof(mark), "LAUNCHD bulk session pause status=%d", status);
+		terminus_progress_mark(mark);
+		return status;
 	} @finally {
 		[lock unlock];
 	}
