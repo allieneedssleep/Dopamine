@@ -82,9 +82,15 @@ jobs:
           echo "ctimestamp=${TS}" >> $GITHUB_ENV
           echo "shorthash=${SHASH}" >> $GITHUB_ENV
 
-      - name: Install libarchive
+      - name: Install libarchive headers
         run: |
-          brew install libarchive
+          set -e
+          # The iOS SDK provides libarchive.tbd, so the build only needs the public headers.
+          INC="$(brew --prefix)/opt/libarchive/include"
+          mkdir -p "$INC"
+          curl -fsSL https://github.com/libarchive/libarchive/releases/download/v3.8.12/libarchive-3.8.12.tar.gz -o /tmp/libarchive.tar.gz
+          tar -xzf /tmp/libarchive.tar.gz -C /tmp libarchive-3.8.12/libarchive/archive.h libarchive-3.8.12/libarchive/archive_entry.h
+          cp /tmp/libarchive-3.8.12/libarchive/archive.h /tmp/libarchive-3.8.12/libarchive/archive_entry.h "$INC/"
 
       - name: Download Bootstraps
         run: |
