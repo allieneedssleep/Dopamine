@@ -70,6 +70,7 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 @property(nonatomic) BOOL appPausedLaunchdBulk;
 - (int)acquireAppBulkSession;
 - (void)releaseAppBulkSessionAndResumeLaunchd;
+- (NSError *)elevatePrivilegesWritableOnly;
 - (void)runWithErrorInternal:(NSError **)errOut didRemoveJailbreak:(BOOL*)didRemove showLogs:(BOOL *)showLogs;
 @end
 
@@ -442,8 +443,93 @@ static BOOL TerminusCheckedRead(uint64_t address, void *output, size_t size)
     return nil;
 }
 
+// On iOS 27 (SPTM + SPRR) the fields that decide uid, sandbox and platform
+// status are in read-only zones:
+//   - proc_ro is read-only and holds p_csflags and the p_ucred pointer;
+//   - struct ucred is read-only and holds uid/gid and the MAC label pointer;
+//   - the sandbox profile sits inside that read-only MAC label;
+//   - thread_ro is read-only and holds tro_cred; vfs_context_current() is
+//     current_thread_ro() itself, so VFS and sandbox checks read it directly.
+// Readers re-check the zone and the backreferences, so a pointer swap also
+// panics, and a store into a read-only zone is refused by SPRR (panic).
+// The writable copies (proc.p_uid, proc.p_gid, proc.p_suid, proc.p_flag,
+// ...) exist, but no authorization check reads them.
+// Therefore this function does no kernel write at all. It reads and checks
+// the objects, logs them with launchd's credential for reference, and
+// returns an explicit error instead of issuing a store that would panic.
+- (NSError *)elevatePrivilegesWritableOnly
+{
+    NSTimeInterval elevateStart = NSProcessInfo.processInfo.systemUptime;
+    TerminusProgress(@"APP elevate begin");
+    TerminusProgress(@"APP elevate mode=writable-only");
+
+    uint64_t proc = proc_self();
+    uint64_t procRo = 0;
+    uint64_t ucred = 0;
+    uint64_t label = 0;
+    uint32_t procPid = 0;
+    uint32_t uid = 0;
+    uint32_t csflags = 0;
+    uint32_t statusFlags = 0;
+
+    BOOL hasProcRo = gSystemInfo.kernelStruct.proc_ro.exists && koffsetof(proc, proc_ro) != 0;
+    BOOL readPid = proc && TerminusCheckedRead(proc + koffsetof(proc, pid), &procPid, sizeof(procPid));
+    BOOL readProcRo = hasProcRo && TerminusCheckedRead(proc + koffsetof(proc, proc_ro), &procRo, sizeof(procRo)) && procRo != 0;
+    BOOL readUcred = readProcRo && TerminusCheckedRead(procRo + koffsetof(proc_ro, ucred), &ucred, sizeof(ucred)) && ucred != 0;
+    BOOL readCsflags = readProcRo && TerminusCheckedRead(procRo + koffsetof(proc_ro, csflags), &csflags, sizeof(csflags));
+    BOOL readLabel = readUcred && TerminusCheckedRead(ucred + koffsetof(ucred, label), &label, sizeof(label));
+    BOOL readUid = readUcred && TerminusCheckedRead(ucred + koffsetof(ucred, uid), &uid, sizeof(uid));
+    csops(getpid(), CS_OPS_STATUS, &statusFlags, sizeof(statusFlags));
+    BOOL sane = readPid && procPid == (uint32_t)getpid() && readCsflags && readLabel && readUid && uid == (uint32_t)getuid();
+
+    NSString *audit = [NSString stringWithFormat:
+        @"Terminus: elevate audit proc=0x%llx proc_ro=0x%llx ucred=0x%llx label=0x%llx csflags=0x%x status=0x%x uid=%u/%u pid=%u/%d ok=%d",
+        proc, procRo, ucred, label, csflags, statusFlags, uid, getuid(), procPid, getpid(), sane];
+    NSLog(@"[Terminus] %@", audit);
+    [[DOUIManager sharedInstance] sendLog:audit debug:NO];
+    TerminusProgress([NSString stringWithFormat:
+        @"APP elevate audit proc_ro=0x%llx ucred=0x%llx label=0x%llx csflags=0x%x status=0x%x uid=%u/%u ok=%d",
+        procRo, ucred, label, csflags, statusFlags, uid, getuid(), sane]);
+
+    if (!sane) {
+        TerminusProgress(@"APP elevate self-check failed");
+        NSString *message = [NSString stringWithFormat:
+            @"Terminus: kernel credential self-check failed, no write done (proc=0x%llx proc_ro=0x%llx ucred=0x%llx uid=%u/%u pid=%u/%d)",
+            proc, procRo, ucred, uid, getuid(), procPid, getpid()];
+        NSLog(@"[Terminus] %@", message);
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey: message}];
+    }
+
+    // Read-only reference: launchd (pid 1) owns the root, unsandboxed,
+    // platform credential that elevation would need to adopt.
+    uint64_t launchdProc = proc_find(1);
+    uint64_t launchdProcRo = 0, launchdUcred = 0, launchdLabel = 0;
+    uint32_t launchdUid = 0, launchdCsflags = 0;
+    BOOL launchdOK = launchdProc &&
+        TerminusCheckedRead(launchdProc + koffsetof(proc, proc_ro), &launchdProcRo, sizeof(launchdProcRo)) && launchdProcRo &&
+        TerminusCheckedRead(launchdProcRo + koffsetof(proc_ro, ucred), &launchdUcred, sizeof(launchdUcred)) && launchdUcred &&
+        TerminusCheckedRead(launchdProcRo + koffsetof(proc_ro, csflags), &launchdCsflags, sizeof(launchdCsflags)) &&
+        TerminusCheckedRead(launchdUcred + koffsetof(ucred, uid), &launchdUid, sizeof(launchdUid)) &&
+        TerminusCheckedRead(launchdUcred + koffsetof(ucred, label), &launchdLabel, sizeof(launchdLabel));
+    TerminusProgress([NSString stringWithFormat:
+        @"APP elevate launchd ok=%d proc=0x%llx proc_ro=0x%llx ucred=0x%llx uid=%u csflags=0x%x label=0x%llx",
+        launchdOK, launchdProc, launchdProcRo, launchdUcred, launchdUid, launchdCsflags, launchdLabel]);
+
+    TerminusProgress(@"APP elevate blocked reason=ro-cred-zones");
+    NSString *message = [NSString stringWithFormat:
+        @"Terminus: cannot elevate. ucred, proc_ro (which holds the code-sign flags) and the sandbox label are in SPRR read-only zones on this kernel; a store to them panics and pointer swaps fail the zone and backreference checks. Writable copies exist, but no authorization check reads them. uid=%u status=0x%x (%.2fs)",
+        getuid(), statusFlags, NSProcessInfo.processInfo.systemUptime - elevateStart];
+    NSLog(@"[Terminus] %@", message);
+    [[DOUIManager sharedInstance] sendLog:message debug:NO];
+    return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
 - (NSError *)elevatePrivileges
 {
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        // iOS 27: uid, sandbox label and code-sign flags live in read-only zones.
+        return [self elevatePrivilegesWritableOnly];
+    }
     NSTimeInterval elevateStart = NSProcessInfo.processInfo.systemUptime;
     BOOL terminusDirect = [[DOEnvironmentManager sharedManager] isTerminusDirectMode];
     if (terminusDirect) TerminusProgress(@"APP elevate begin");
