@@ -20,6 +20,7 @@
 #import "DOSceneDelegate.h"
 #import "DOPSJetsamListItemsController.h"
 #import "DOButtonCell.h"
+#import "DOLogCrashViewController.h"
 
 @interface DOSettingsController ()
 
@@ -250,6 +251,14 @@
                 [specifiers addObject:verboseLogSpecifier];
             }
             
+            PSSpecifier *lastLogSpecifier = [PSSpecifier preferenceSpecifierNamed:@"" target:self set:defSetter get:defGetter detail:nil cell:PSStaticTextCell edit:nil];
+            [lastLogSpecifier setProperty:@"Settings_Last_Log" forKey:@"title"];
+            [lastLogSpecifier setProperty:[DOButtonCell class] forKey:@"cellClass"];
+            [lastLogSpecifier setProperty:buttonHeight forKey:@"height"];
+            [lastLogSpecifier setProperty:@"doc.text" forKey:@"image"];
+            [lastLogSpecifier setProperty:@"viewLastLogPressed" forKey:@"action"];
+            [specifiers addObject:lastLogSpecifier];
+
             PSSpecifier *idownloadSpecifier = [PSSpecifier preferenceSpecifierNamed:DOLocalizedString(@"Settings_iDownload") target:self set:@selector(setIDownloadEnabled:specifier:) get:@selector(readIDownloadEnabled:) detail:nil cell:PSSwitchCell edit:nil];
             [idownloadSpecifier setProperty:@YES forKey:@"enabled"];
             [idownloadSpecifier setProperty:@"idownloadEnabled" forKey:@"key"];
@@ -748,6 +757,19 @@
     [[DOUIManager sharedInstance] resetSettings];
     [self.navigationController popToRootViewControllerAnimated:YES];
     [self reloadSpecifiers];
+}
+
+- (void)viewLastLogPressed
+{
+    NSString *logText = [[[DOUIManager sharedInstance] logRecord] componentsJoinedByString:@"\n"];
+    if (logText.length == 0) {
+        logText = DOLocalizedString(@"Settings_No_Log");
+    }
+    DOLogCrashViewController *logViewController = [[DOLogCrashViewController alloc] initWithTitle:DOLocalizedString(@"Settings_Last_Log")];
+    logViewController.headerText = DOLocalizedString(@"Settings_Last_Log");
+    logViewController.logText = logText;
+    logViewController.exitOnDismiss = NO;
+    [self.navigationController pushViewController:logViewController animated:YES];
 }
 
 

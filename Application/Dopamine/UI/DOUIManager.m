@@ -11,6 +11,14 @@
 #import "DOTheme.h"
 #import "NSString+Version.h"
 #import <pthread.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <unistd.h>
+
+@interface DOUIManager ()
+@property (nonatomic, copy) NSString *persistentLogPath;
+@property (nonatomic, assign) int persistentLogFd;
+@end
 
 @implementation DOUIManager
 
@@ -31,6 +39,19 @@
         _preferenceManager = [DOPreferenceManager sharedManager];
         _logRecord = [NSMutableArray new];
         _logLock = [NSLock new];
+        _persistentLogPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/last_jailbreak.log"];
+        _persistentLogFd = open(_persistentLogPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        // Reload the log of the last jailbreak attempt so it is still readable
+        // after a reboot (for example after a kernel panic).
+        NSData *savedLogData = [NSData dataWithContentsOfFile:_persistentLogPath];
+        NSString *savedLog = savedLogData ? [[NSString alloc] initWithData:savedLogData encoding:NSUTF8StringEncoding] : nil;
+        if (savedLog.length > 0) {
+            for (NSString *line in [savedLog componentsSeparatedByString:@"\n"]) {
+                if (line.length > 0) {
+                    [_logRecord addObject:line];
+                }
+            }
+        }
     }
     return self;
 }
@@ -207,12 +228,18 @@
 
 - (void)sendLog:(NSString*)log debug:(BOOL)debug update:(BOOL)update
 {
-    if (!self.logView || !log)
+    if (!log)
         return;
 
     [_logLock lock];
 
     [self.logRecord addObject:log];
+    [self appendPersistentLogLine:log];
+
+    if (!self.logView) {
+        [_logLock unlock];
+        return;
+    }
 
     BOOL isDebug = self.logView.class == DODebugLogView.class;
     if (debug && !isDebug) {
@@ -296,8 +323,43 @@
     });
 }
 
+- (void)appendPersistentLogLine:(NSString *)log
+{
+    if (self.persistentLogFd < 0) {
+        self.persistentLogFd = open(self.persistentLogPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (self.persistentLogFd < 0) return;
+    }
+
+    NSData *data = [[log stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+
+    const uint8_t *bytes = data.bytes;
+    size_t remaining = data.length;
+    while (remaining > 0) {
+        ssize_t written = write(self.persistentLogFd, bytes, remaining);
+        if (written <= 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        bytes += written;
+        remaining -= (size_t)written;
+    }
+    // Flush every line so the log survives an immediate panic or reboot.
+    fsync(self.persistentLogFd);
+}
+
 - (void)startLogCapture
 {
+    // Start every jailbreak attempt with a fresh log on disk.
+    [_logLock lock];
+    [_logRecord removeAllObjects];
+    if (self.persistentLogFd >= 0) {
+        ftruncate(self.persistentLogFd, 0);
+        lseek(self.persistentLogFd, 0, SEEK_END);
+        fsync(self.persistentLogFd);
+    }
+    [_logLock unlock];
+
     [self observeFileDescriptor:STDOUT_FILENO withCallback:^(char *line) {
         NSString *str = [NSString stringWithUTF8String:line];
         [self sendLog:str debug:YES];

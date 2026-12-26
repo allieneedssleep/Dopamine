@@ -25,6 +25,7 @@
     if (self = [super init])
     {
         self.title = title;
+        self.exitOnDismiss = YES;
     }
     return self;
 }
@@ -34,7 +35,7 @@
     [super viewDidLoad];
     [DOPSListController setupViewControllerStyle:self];
 
-    UIView *header = [DOPSListItemsController makeHeader:DOLocalizedString(@"Log_Error") withTarget:self];
+    UIView *header = [DOPSListItemsController makeHeader:(self.headerText ?: DOLocalizedString(@"Log_Error")) withTarget:self];
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
@@ -77,8 +78,12 @@
         [_logView.bottomAnchor constraintEqualToAnchor:shareButton.topAnchor constant:-10]
     ]];
 
-    NSArray *reverseLog = [[[DOUIManager sharedInstance] logRecord] reverseObjectEnumerator].allObjects;
-    _logView.text = [reverseLog componentsJoinedByString:@"\n"];
+    NSString *logText = self.logText;
+    if (!logText) {
+        NSArray *reverseLog = [[[DOUIManager sharedInstance] logRecord] reverseObjectEnumerator].allObjects;
+        logText = [reverseLog componentsJoinedByString:@"\n"];
+    }
+    _logView.text = logText;
     _logView.editable = NO;
     _logView.font = [UIFont systemFontOfSize:14];
     _logView.textColor = [UIColor whiteColor];
@@ -88,6 +93,7 @@
 - (void)viewWillDisappear:(BOOL)animated
 {
     [super viewWillDisappear:animated];
+    if (!self.exitOnDismiss) return;
     [[UIApplication sharedApplication] performSelector:@selector(suspend)];
     [NSThread sleepForTimeInterval:0.3];
     exit(0);

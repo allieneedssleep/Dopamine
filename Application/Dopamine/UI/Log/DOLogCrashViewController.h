@@ -14,6 +14,13 @@ NS_ASSUME_NONNULL_BEGIN
     UITextView *_logView;
 }
 
+// When NO, leaving this screen does not terminate the app. Defaults to YES.
+@property (nonatomic, assign) BOOL exitOnDismiss;
+// Text to show. When nil, the current log record is shown (latest entry first).
+@property (nonatomic, copy, nullable) NSString *logText;
+// Header title. When nil, the error title is shown.
+@property (nonatomic, copy, nullable) NSString *headerText;
+
 - (id)initWithTitle:(NSString*)title;
 
 @end
