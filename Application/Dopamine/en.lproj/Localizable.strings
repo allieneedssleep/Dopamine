@@ -43,6 +43,8 @@
 "Settings_Verbose_Logs" = "Verbose Logs";
 "Settings_Last_Log" = "Last Jailbreak Log";
 "Settings_No_Log" = "No log saved yet";
+"Settings_Terminus_Log" = "Terminus Framework Log";
+"Settings_No_Terminus_Log" = "No Terminus log saved yet";
 "Settings_Apps_JIT" = "Allow JIT in Apps";
 "Settings_Allow_Old_arm64e_ABI_Libraries" = "Allow Legacy arm64e Libraries";
 "Settings_Jetsam_Multiplier" = "Jetsam Multiplier";

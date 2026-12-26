@@ -90,6 +90,15 @@
     _logView.backgroundColor = [UIColor clearColor];
 }
 
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    if (self.scrollToEnd && _logView.text.length > 0) {
+        [_logView layoutIfNeeded];
+        [_logView scrollRangeToVisible:NSMakeRange(_logView.text.length - 1, 1)];
+    }
+}
+
 - (void)viewWillDisappear:(BOOL)animated
 {
     [super viewWillDisappear:animated];

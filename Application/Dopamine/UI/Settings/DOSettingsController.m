@@ -259,6 +259,14 @@
             [lastLogSpecifier setProperty:@"viewLastLogPressed" forKey:@"action"];
             [specifiers addObject:lastLogSpecifier];
 
+            PSSpecifier *terminusLogSpecifier = [PSSpecifier preferenceSpecifierNamed:@"" target:self set:defSetter get:defGetter detail:nil cell:PSStaticTextCell edit:nil];
+            [terminusLogSpecifier setProperty:@"Settings_Terminus_Log" forKey:@"title"];
+            [terminusLogSpecifier setProperty:[DOButtonCell class] forKey:@"cellClass"];
+            [terminusLogSpecifier setProperty:buttonHeight forKey:@"height"];
+            [terminusLogSpecifier setProperty:@"doc.text.magnifyingglass" forKey:@"image"];
+            [terminusLogSpecifier setProperty:@"viewTerminusLogPressed" forKey:@"action"];
+            [specifiers addObject:terminusLogSpecifier];
+
             PSSpecifier *idownloadSpecifier = [PSSpecifier preferenceSpecifierNamed:DOLocalizedString(@"Settings_iDownload") target:self set:@selector(setIDownloadEnabled:specifier:) get:@selector(readIDownloadEnabled:) detail:nil cell:PSSwitchCell edit:nil];
             [idownloadSpecifier setProperty:@YES forKey:@"enabled"];
             [idownloadSpecifier setProperty:@"idownloadEnabled" forKey:@"key"];
@@ -769,6 +777,23 @@
     logViewController.headerText = DOLocalizedString(@"Settings_Last_Log");
     logViewController.logText = logText;
     logViewController.exitOnDismiss = NO;
+    logViewController.scrollToEnd = YES;
+    [self.navigationController pushViewController:logViewController animated:YES];
+}
+
+- (void)viewTerminusLogPressed
+{
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/krw-probe.txt"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    NSString *logText = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    if (logText.length == 0) {
+        logText = DOLocalizedString(@"Settings_No_Terminus_Log");
+    }
+    DOLogCrashViewController *logViewController = [[DOLogCrashViewController alloc] initWithTitle:DOLocalizedString(@"Settings_Terminus_Log")];
+    logViewController.headerText = DOLocalizedString(@"Settings_Terminus_Log");
+    logViewController.logText = logText;
+    logViewController.exitOnDismiss = NO;
+    logViewController.scrollToEnd = YES;
     [self.navigationController pushViewController:logViewController animated:YES];
 }
 

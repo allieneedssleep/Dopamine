@@ -20,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *logText;
 // Header title. When nil, the error title is shown.
 @property (nonatomic, copy, nullable) NSString *headerText;
+// When YES, the text scrolls to the last line when the screen appears.
+@property (nonatomic, assign) BOOL scrollToEnd;
 
 - (id)initWithTitle:(NSString*)title;
 
