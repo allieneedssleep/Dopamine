@@ -89,9 +89,14 @@ char *boot_manifest_hash(void);
 
 #define prebootUUIDPath(path) ({ \
 	static char outPath[PATH_MAX]; \
-	strlcpy(outPath, "/private/preboot/", PATH_MAX); \
-	strlcat(outPath, boot_manifest_hash(), PATH_MAX); \
-	strlcat(outPath, path, PATH_MAX); \
+	const char *bootHash = boot_manifest_hash(); \
+	if (bootHash && bootHash[0]) { \
+		strlcpy(outPath, "/private/preboot/", PATH_MAX); \
+		strlcat(outPath, bootHash, PATH_MAX); \
+		strlcat(outPath, path, PATH_MAX); \
+	} else { \
+		outPath[0] = 0; \
+	} \
 	(outPath); \
 })
 

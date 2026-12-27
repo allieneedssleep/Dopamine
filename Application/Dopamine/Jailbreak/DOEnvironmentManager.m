@@ -6,6 +6,7 @@
 //
 
 #import "DOEnvironmentManager.h"
+#import "DOBootstrapper+zstd.h"
 #import "UIImage+JPEG2000.h"
 
 #import <sys/sysctl.h>
@@ -93,14 +94,28 @@ extern char **environ;
 
 - (NSString *)activePrebootPath
 {
-    NSString *bootManifestString = [NSString stringWithUTF8String:boot_manifest_hash()];
-    return [[self privatePrebootPath] stringByAppendingPathComponent:bootManifestString];
+    char *bootManifestHash = boot_manifest_hash();
+    if (bootManifestHash && bootManifestHash[0]) {
+        NSString *bootManifestString = [NSString stringWithUTF8String:bootManifestHash];
+        if (bootManifestString.length) {
+            return [[self privatePrebootPath] stringByAppendingPathComponent:bootManifestString];
+        }
+    }
+    // Fall back to the hash that iOS stores in /private/preboot/active
+    NSString *activeFile = [[self privatePrebootPath] stringByAppendingPathComponent:@"active"];
+    NSString *activeHash = [NSString stringWithContentsOfFile:activeFile encoding:NSUTF8StringEncoding error:nil];
+    activeHash = [activeHash stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (activeHash.length) {
+        return [[self privatePrebootPath] stringByAppendingPathComponent:activeHash];
+    }
+    return nil;
 }
 
 - (void)locateJailbreakRoot
 {
     if (!gSystemInfo.jailbreakInfo.rootPath) {
         NSString *activePrebootPath = [self activePrebootPath];
+        if (!activePrebootPath) return;
         
         NSString *randomizedJailbreakPath;
         
@@ -178,9 +193,12 @@ extern char **environ;
     // return [NSError errorWithDomain:@"Cleaned" code:1 userInfo:nil];
 
     if (!gSystemInfo.jailbreakInfo.rootPath || _bootstrapNeedsMigration) {
-        [_bootstrapper ensurePrivatePrebootIsWritable];
-
         NSString *activePrebootPath = [self activePrebootPath];
+        if (!activePrebootPath) {
+            return [NSError errorWithDomain:@"Dopamine" code:1 userInfo:@{NSLocalizedDescriptionKey : @"Failed to resolve the active preboot path"}];
+        }
+
+        [_bootstrapper ensurePrivatePrebootIsWritable];
 
         NSString *characterSet = @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         NSUInteger stringLen = 6;
@@ -337,6 +355,11 @@ extern char **environ;
 
 - (void)runUnsandboxed:(void (^)(void))unsandboxBlock
 {
+    if ([self isTerminusDirectMode]) {
+        // The app credential and sandbox label are read-only on this kernel,
+        // privileged work is done by root helpers spawned through launchd.
+        return;
+    }
     if ([self isInstalledThroughTrollStore]) {
         unsandboxBlock();
     }
@@ -354,6 +377,10 @@ extern char **environ;
 
 - (void)runAsRoot:(void (^)(void))rootBlock
 {
+    if ([self isTerminusDirectMode]) {
+        // The app stays uid 501; privileged work is done by root helpers.
+        return;
+    }
     uint32_t orgUser = geteuid();
     uint32_t orgGroup = getegid();
     
@@ -848,6 +875,18 @@ extern char **environ;
     return errOut;
 }
 
+- (NSError *)decompressBootstrapToTarPath:(NSString *)tarPath
+{
+    uint64_t cfver = (((uint64_t)kCFCoreFoundationVersionNumber / 100) * 100);
+    NSString *bootstrapVersion = cfver >= 2000 ? @"1900" : [NSString stringWithFormat:@"%llu", cfver];
+    NSString *zstdPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:[NSString stringWithFormat:@"bootstrap_%@.tar.zst", bootstrapVersion]];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:zstdPath]) {
+        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Bundled bootstrap %@ is missing", zstdPath.lastPathComponent]}];
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:tarPath error:nil];
+    return [_bootstrapper decompressZstd:zstdPath toTar:tarPath];
+}
+
 - (NSError *)finalizeBootstrap
 {
     return [_bootstrapper finalizeBootstrap];
@@ -890,6 +929,11 @@ extern char **environ;
 
 - (NSError *)updateBootLogo
 {
+    if ([self isTerminusDirectMode]) {
+        // The boot logo lives inside the read-only jailbreak root here; the
+        // bundled one from BaseBin is used as is.
+        return nil;
+    }
     const char *bootLogoPath = JBROOT_PATH("/basebin/bootlogo.jp2");
     if ([[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"bootlogoEnabled" fallback:YES]) {
         UIImage *bootLogoImage;

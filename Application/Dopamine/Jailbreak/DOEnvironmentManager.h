@@ -76,6 +76,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)isTerminusDirectMode;
 
 - (NSError *)prepareBootstrap;
+- (NSError *)decompressBootstrapToTarPath:(NSString *)tarPath;
 - (NSError *)finalizeBootstrap;
 - (NSError *)deleteBootstrap;
 - (NSError *)reinstallPackageManagers;

@@ -1540,6 +1540,12 @@ done:
 
 - (NSError *)loadBasebinTrustcache
 {
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        // Already uploaded from the staged basebin.tar copy before the root
+        // helper was spawned (the helper itself is a BaseBin binary).
+        TerminusProgress(@"APP basebin trustcache already uploaded");
+        return nil;
+    }
     trustcache_file_v1 *basebinTcFile = NULL;
     if (trustcache_file_build_from_path(JBROOT_PATH("/basebin/basebin.tc"), &basebinTcFile) == 0) {
         int r = trustcache_file_upload_with_uuid(basebinTcFile, BASEBIN_TRUSTCACHE_UUID);
@@ -1607,8 +1613,164 @@ void *boomerang_server(struct boomerang_info *info)
     return nil;
 }
 
+- (NSError *)terminusEnvironmentError:(NSString *)message
+{
+    return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey : message ?: @"Terminus environment error"}];
+}
+
+- (NSString *)terminusFileTail:(NSString *)path maxLength:(NSUInteger)maxLength
+{
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!text.length) return @"";
+    if (text.length > maxLength) text = [text substringFromIndex:text.length - maxLength];
+    return [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+// Terminus direct mode: the app cannot become root, so it extracts the bundled
+// BaseBin archive into its container, uploads the BaseBin trustcache from that
+// copy, and asks launchd (pid 1, uid 0) to spawn the terminushelper binary as a
+// root process. The helper creates the jailbreak root, /var/jb, BaseBin and the
+// Procursus bootstrap and writes a result file into Documents.
+- (NSError *)prepareTerminusEnvironment
+{
+    TerminusProgress(@"APP rootenv begin");
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *bundlePath = [NSBundle mainBundle].bundlePath;
+    if (!docs.length || !bundlePath.length) {
+        return [self terminusEnvironmentError:@"Terminus: cannot resolve app paths"];
+    }
+    NSString *stagePath = [docs stringByAppendingPathComponent:@"terminus-stage"];
+    NSString *resultPath = [docs stringByAppendingPathComponent:@"terminus-helper.result"];
+    NSString *configPath = [docs stringByAppendingPathComponent:@"terminus-helper.conf"];
+    NSString *logPath = [docs stringByAppendingPathComponent:@"terminus-helper.log"];
+    NSString *bootstrapTarPath = [docs stringByAppendingPathComponent:@"terminus-bootstrap.tar"];
+    NSString *bundleBasebinTar = [bundlePath stringByAppendingPathComponent:@"basebin.tar"];
+
+    // 1. Extract the bundled BaseBin archive into the app container so the root
+    //    helper can be started from there.
+    [fileManager removeItemAtPath:stagePath error:nil];
+    int extractRC = libarchive_unarchive(bundleBasebinTar.fileSystemRepresentation, stagePath.fileSystemRepresentation);
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv extract basebin rc=%d", extractRC]);
+    if (extractRC != 0) {
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: extracting basebin.tar failed (%d)", extractRC]];
+    }
+    NSString *helperPath = [stagePath stringByAppendingPathComponent:@"basebin/terminushelper"];
+    NSString *tcPath = [stagePath stringByAppendingPathComponent:@"basebin/basebin.tc"];
+    if (![fileManager fileExistsAtPath:helperPath] || ![fileManager fileExistsAtPath:tcPath]) {
+        return [self terminusEnvironmentError:@"Terminus: basebin.tar has no terminushelper or basebin.tc"];
+    }
+    chmod(helperPath.fileSystemRepresentation, 0755);
+
+    // 2. Upload the BaseBin trustcache from the extracted copy. The helper is a
+    //    BaseBin binary, so it only executes after this succeeds.
+    uint64_t tcRootSymbol = ksymbol_txm(txm_trustcache_root);
+    BOOL tcLayoutOK = tcRootSymbol != 0 && ksizeof(trustcache) != 0 &&
+        koffsetof(trustcache, nextptr) != 0 && koffsetof(trustcache, fileptr) != 0 &&
+        koffsetof(trustcache, size) != 0;
+    TerminusProgress([NSString stringWithFormat:
+        @"APP rootenv tc layout root=0x%llx sptmargs=0x%llx next=0x%llx prev=0x%llx file=0x%llx size=0x%llx type=0x%llx struct=0x%llx ok=%d",
+        tcRootSymbol, ksymbol(SPTMArgs), koffsetof(trustcache, nextptr), koffsetof(trustcache, prevptr),
+        koffsetof(trustcache, fileptr), koffsetof(trustcache, size), koffsetof(trustcache, type),
+        ksizeof(trustcache), tcLayoutOK]);
+    if (!tcLayoutOK) {
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: trustcache layout is incomplete (root=0x%llx next=0x%llx file=0x%llx size=0x%llx struct=0x%llx)", tcRootSymbol, koffsetof(trustcache, nextptr), koffsetof(trustcache, fileptr), koffsetof(trustcache, size), ksizeof(trustcache)]];
+    }
+    trustcache_file_v1 *basebinTcFile = NULL;
+    if (trustcache_file_build_from_path(tcPath.fileSystemRepresentation, &basebinTcFile) != 0) {
+        return [self terminusEnvironmentError:@"Terminus: building the BaseBin trustcache from the staged copy failed"];
+    }
+    int sessionStatus = [self acquireAppBulkSession];
+    if (sessionStatus != 0) {
+        free(basebinTcFile);
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: fast session unavailable for the BaseBin trustcache (%d)", sessionStatus]];
+    }
+    int uploadResult = trustcache_file_upload_with_uuid(basebinTcFile, BASEBIN_TRUSTCACHE_UUID);
+    free(basebinTcFile);
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv trustcache upload=%d", uploadResult]);
+    if (uploadResult != 0) {
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: uploading the BaseBin trustcache failed (%d)", uploadResult]];
+    }
+
+    // 3. The helper has no zstd decoder, so hand it a plain tar.
+    NSError *decompressError = [[DOEnvironmentManager sharedManager] decompressBootstrapToTarPath:bootstrapTarPath];
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv bootstrap tar ok=%d", decompressError == nil]);
+    if (decompressError) {
+        return decompressError;
+    }
+
+    // 4. Configure the helper and spawn it as uid 0 through launchd.
+    char *manifestHash = boot_manifest_hash();
+    NSString *hashString = (manifestHash && manifestHash[0]) ? [NSString stringWithUTF8String:manifestHash] : @"";
+    static const char rootCharset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    char rootSuffix[7] = {0};
+    for (int i = 0; i < 6; i++) {
+        rootSuffix[i] = rootCharset[arc4random_uniform((uint32_t)(sizeof(rootCharset) - 1))];
+    }
+    NSString *rootName = [NSString stringWithFormat:@"dopamine-%s", rootSuffix];
+    NSString *reportPath = [docs stringByAppendingPathComponent:@"krw-probe.txt"];
+    NSString *config = [NSString stringWithFormat:
+        @"DOCS=%@\nROOTNAME=%@\nHASH=%@\nBASEBIN_TAR=%@\nBOOTSTRAP_TAR=%@\nREPORT_PATH=%@\n",
+        docs, rootName, hashString ?: @"", bundleBasebinTar, bootstrapTarPath, reportPath];
+    [fileManager removeItemAtPath:resultPath error:nil];
+    [fileManager removeItemAtPath:logPath error:nil];
+    NSError *writeError = nil;
+    if (![config writeToFile:configPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError]) {
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: writing the helper config failed: %@", writeError.localizedDescription ?: @"unknown"]];
+    }
+
+    int spawnPid = -1;
+    NSString *remoteDetail = @"";
+    BOOL spawnOK = TerminusRCSpawnRootHelper(helperPath, @"setup", configPath, &spawnPid, &remoteDetail);
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv spawn ok=%d pid=%d detail=%@", spawnOK, spawnPid, remoteDetail ?: @""]);
+    if (!spawnOK) {
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: launchd could not spawn the root helper (%@)", remoteDetail ?: @"unknown"]];
+    }
+
+    // 5. Wait for the helper result file (bootstrap extraction takes a while).
+    NSString *resultText = nil;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 300.0;
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
+        resultText = [NSString stringWithContentsOfFile:resultPath encoding:NSUTF8StringEncoding error:nil];
+        if (resultText.length) break;
+        usleep(200 * 1000);
+    }
+    if (!resultText.length) {
+        NSString *tail = [self terminusFileTail:logPath maxLength:1200];
+        TerminusProgress([NSString stringWithFormat:@"APP rootenv helper timeout log=%@", tail]);
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: the root helper did not finish. Helper log: %@", tail.length ? tail : @"(empty)"]];
+    }
+
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    for (NSString *line in [resultText componentsSeparatedByString:@"\n"]) {
+        NSRange equals = [line rangeOfString:@"="];
+        if (equals.location == NSNotFound || equals.location == 0) continue;
+        result[[line substringToIndex:equals.location]] = [line substringFromIndex:equals.location + 1];
+    }
+    int helperStatus = [result[@"STATUS"] intValue];
+    NSString *rootPath = result[@"ROOT"];
+    NSString *helperLog = [self terminusFileTail:logPath maxLength:1200];
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv helper status=%d root=%@ log=%@", helperStatus, rootPath ?: @"", helperLog]);
+    if (helperStatus != 0 || !rootPath.length) {
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: the root helper failed (status=%d). Helper log: %@", helperStatus, helperLog.length ? helperLog : @"(empty)"]];
+    }
+    if (![fileManager fileExistsAtPath:rootPath]) {
+        return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: helper reported a missing root at %@", rootPath]];
+    }
+    if (gSystemInfo.jailbreakInfo.rootPath) free(gSystemInfo.jailbreakInfo.rootPath);
+    gSystemInfo.jailbreakInfo.rootPath = strdup(rootPath.UTF8String);
+    NSString *line = [NSString stringWithFormat:@"Terminus: root helper prepared %@ (launchd spawn pid=%d)", rootPath, spawnPid];
+    NSLog(@"[Terminus] %@", line);
+    [[DOUIManager sharedInstance] sendLog:line debug:NO];
+    return nil;
+}
+
 - (NSError *)injectLaunchdHook
 {
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        TerminusProgress(@"APP launchd hook bridge not enabled in this build");
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Terminus: the root helper and bootstrap are ready, but the direct-mode launchd hook bridge is not enabled in this build yet."}];
+    }
     NSError *templateError = [self installTerminusTemplatesForLaunchd];
     if (templateError) return templateError;
 
@@ -1910,18 +2072,29 @@ void *boomerang_server(struct boomerang_info *info)
         return;
     }
 
-    // Now that we are unsandboxed, populate the jailbreak root path
-    *errOut = [[DOEnvironmentManager sharedManager] ensureJailbreakRootExists];
-    if (*errOut) {
-        [self cleanUpPostExploitation];
-        return;
-    }
     if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        // The app credential is read-only here, so a root helper spawned by
+        // launchd creates the jailbreak root, installs BaseBin and extracts the
+        // Procursus bootstrap.
+        *errOut = [self prepareTerminusEnvironment];
+        if (*errOut) {
+            [self cleanUpPostExploitation];
+            return;
+        }
         [[DOUIManager sharedInstance] sendLog:@"Terminus: jailbreak root ready" debug:NO];
+        [[DOUIManager sharedInstance] sendLog:@"Terminus: bootstrap extracted" debug:NO];
     }
-    
-    *errOut = [[DOEnvironmentManager sharedManager] prepareBootstrap];
-    if (*errOut) return;
+    else {
+        // Now that we are unsandboxed, populate the jailbreak root path
+        *errOut = [[DOEnvironmentManager sharedManager] ensureJailbreakRootExists];
+        if (*errOut) {
+            [self cleanUpPostExploitation];
+            return;
+        }
+        
+        *errOut = [[DOEnvironmentManager sharedManager] prepareBootstrap];
+        if (*errOut) return;
+    }
     setenv("PATH", "/sbin:/bin:/usr/sbin:/usr/bin:/var/jb/sbin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/usr/bin", 1);
     setenv("TERM", "xterm-256color", 1);
 
@@ -1931,7 +2104,7 @@ void *boomerang_server(struct boomerang_info *info)
         return;
     }
     
-    if (!tweaksEnabled) {
+    if (!tweaksEnabled && ![[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
         printf("Creating safe mode marker file since tweaks were disabled in settings\n");
         [[NSData data] writeToFile:JBROOT_PATH(@"/basebin/.safe_mode") atomically:YES];
     }

@@ -1424,13 +1424,16 @@ char *boot_manifest_hash(void)
 		io_registry_entry_t registryEntry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
 		if (registryEntry) {
 			CFDataRef bootManifestHashData = IORegistryEntryCreateCFProperty(registryEntry, CFSTR("boot-manifest-hash"), NULL, 0);
-			CFIndex bootManifestHashLength = CFDataGetLength(bootManifestHashData);
-
-			gBuf = malloc((bootManifestHashLength * 2 * sizeof(char)) + sizeof(char));
-			unsigned char *buf = (unsigned char *)CFDataGetBytePtr(bootManifestHashData);
-			convert_data_to_hex_string(buf, bootManifestHashLength, gBuf);
-
-			CFRelease(bootManifestHashData);
+			IOObjectRelease(registryEntry);
+			if (bootManifestHashData) {
+				CFIndex bootManifestHashLength = CFDataGetLength(bootManifestHashData);
+				if (bootManifestHashLength > 0) {
+					gBuf = malloc((bootManifestHashLength * 2 * sizeof(char)) + sizeof(char));
+					unsigned char *buf = (unsigned char *)CFDataGetBytePtr(bootManifestHashData);
+					convert_data_to_hex_string(buf, bootManifestHashLength, gBuf);
+				}
+				CFRelease(bootManifestHashData);
+			}
 		}
 	});
 

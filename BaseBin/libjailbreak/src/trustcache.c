@@ -62,6 +62,10 @@ int trustcache_list_insert(uint64_t tcToInsert)
 {
 	if (!tcToInsert) return -1;
 
+	// Without a reachable trust cache chain there is nothing that can be
+	// linked to; refuse instead of writing through a NULL link.
+	if (_trustcache_list_get_start() == 0) return -1;
+
 	if (ksymbol(SPTMArgs)) {
 		// On SPTM/TXM devices, our allocations are read-only by TXM so it cannot write to the prevptr field 
 		// Since TXM will only add trust caches to the start of the list, we simply add ours to the end
@@ -71,6 +75,7 @@ int trustcache_list_insert(uint64_t tcToInsert)
 		_trustcache_list_enumerate(^(uint64_t tcKaddr, bool *stop) {
 			lastTC = tcKaddr;
 		});
+		if (lastTC == 0) return -1;
 
 		if (koffsetof(trustcache, prevptr)) {
 			kwrite64(tcToInsert + koffsetof(trustcache, prevptr), lastTC);

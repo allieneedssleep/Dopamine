@@ -9,7 +9,7 @@
 
 all: basebin.tar
 
-subprojects: ChOma XPF MachOMerger opainject libjailbreak systemhook forkfix launchdhook hookd boomerang jbctl idownloadd watchdoghook rootlesshooks dopamine
+subprojects: ChOma XPF MachOMerger opainject libjailbreak systemhook forkfix launchdhook hookd boomerang jbctl idownloadd watchdoghook rootlesshooks dopamine terminushelper
 
 ChOma: .build .include
 	@$(MAKE) -C ChOma TARGET=ios DISABLE_SIGNING=1 DISABLE_TESTS=1 DYLIB_LDFLAGS="-install_name @loader_path/libchoma.dylib"
@@ -78,6 +78,10 @@ dopamine: .build .include libjailbreak XPF ChOma
 	$(MAKE) -C dopamine
 	@cp dopamine/dopamine .build
 
+terminushelper: .build
+	$(MAKE) -C terminushelper
+	@cp terminushelper/terminushelper .build
+
 .build:
 	rm -rf .build
 	mkdir -p .build
@@ -125,6 +129,7 @@ clean:
 	@$(MAKE) -C dyldhook $@
 	@$(MAKE) -C dopamine $@
 	@$(MAKE) -C hookd $@
+	@$(MAKE) -C terminushelper $@
 	@rm -rf .build
 	@rm -rf .include
 	@rm -rf basebin.tar
