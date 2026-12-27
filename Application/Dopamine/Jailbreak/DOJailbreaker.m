@@ -1243,7 +1243,12 @@ done:
 
     uint64_t diagSelfTask = proc_task(proc);
     uint64_t diagLaunchdTask = launchdProc ? proc_task(launchdProc) : 0;
-    TerminusRunReadOnlyDiagnosticsV2(diagSelfTask, diagLaunchdTask);
+    // The layout diagnostics are off by default. They issue many extra
+    // bulk reads (which retarget the shared host_statistics64 cache record),
+    // so only run them when TERMINUS_DIAG2 is set in the environment.
+    if (NSProcessInfo.processInfo.environment[@"TERMINUS_DIAG2"] != nil) {
+        TerminusRunReadOnlyDiagnosticsV2(diagSelfTask, diagLaunchdTask);
+    }
 
     TerminusProgress(@"APP elevate rc begin");
     NSString *rcDetail = @"";
