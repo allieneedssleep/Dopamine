@@ -16,9 +16,14 @@
 //      thread_ro into x27.  The x27 spill on the call thread's kernel stack is
 //      overwritten with the target thread_ro.  Releasing the mutex lets the
 //      kernel install our exception port into the target thread_ro itself.
-//   2. Entry: the target thread (blocked in mach_msg) has its saved user state
-//      patched to call getpid() and return to the unmapped address 0x401.  The
-//      BAD_ACCESS exception arrives on our exception port with x0 = getpid().
+//   2. Entry: pc, lr, cpsr, x16 and x17 of a saved user state are covered by
+//      the kernel jophash (ml_check_signed_state panics on a raw write:
+//      "JOP Hash Mismatch Detected").  sp and fp are not hashed.  The blocked
+//      thread (in mach_msg) gets sp = 0x40 (unmapped first page); after the
+//      wake its first stack use faults with BAD_ACCESS on our exception port.
+//      The reply carries the full new state (pc = getpid, lr = 0x401,
+//      sp = original); the kernel signs that state itself.  The thread then
+//      faults at 0x401 with x0 = getpid().
 //   3. Every following call answers the pending fault with new registers
 //      (pc = function, lr = 0x401, x0..x7 = args, x19..x28 = data).  The
 //      thread runs the function and faults at 0x401 again.
@@ -36,7 +41,8 @@
 //     0x108 (plain) and 0x110 (signed); kstackptr at 0x150; thread.mutex data
 //     at 0x440; ctid at 0x4f0
 //   - arm_saved_state64: flavor 0x15 at 0x0, x0 at 0x8, lr at 0xf8, sp at 0x100,
-//     pc at 0x108, cpsr at 0x110, size 0x130
+//     pc at 0x108, cpsr at 0x110, jophash at 0x128, size 0x130; the jophash
+//     covers pc, cpsr, lr, x16, x17 with the state address as diversifier
 //   - thread_set_exception_ports_internal returns after lck_mtx_lock_slow at
 //     live static 0xfffffff00ac3f838 (the local kinner.macho build is 0x8000
 //     lower); lck_mtx_lock_slow spills its x27 at fp-0x48
@@ -773,42 +779,84 @@ static BOOL TerminusRCSessionBegin(TerminusRCSession *s, uint64_t thread, uint64
     }
     s->actionsInstalled = YES;
 
-    if (!TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, pc), firstFn) ||
-        !TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, lr), TRC_FAKE_LR)) {
-        TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, pc), orig.pc);
-        TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, lr), orig.lr);
-        if (detail) *detail = @"state patch failed";
+    // Only sp (not in the jophash) is changed: point it at the unmapped first
+    // page so the first stack use after the wake faults on our exception port.
+    const uint64_t badSp = 0x40;
+    if (!TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, sp), badSp)) {
+        if (detail) *detail = @"sp patch failed";
         return NO;
     }
     TerminusProgress([NSString stringWithFormat:
-        @"APP rc state patched pc=0x%llx lr=0x%llx", firstFn, TRC_FAKE_LR]);
+        @"APP rc state sp patched sp=0x%llx keep pc=0x%llx lr=0x%llx",
+        badSp, orig.pc, orig.lr]);
 
     if (wake) wake();
 
     TerminusExceptionMessage exc;
     if (!TerminusRCWaitException(s->exPort, &exc, timeoutMs)) {
-        TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, pc), orig.pc);
-        TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, lr), orig.lr);
+        TerminusRCSavedStateWrite64(stateAddr, offsetof(TerminusSavedState64, sp), orig.sp);
         if (detail) *detail = @"no exception after wake";
         return NO;
     }
-    BOOL clean = ((exc.state.pc & 0xFFFFFFFFFFULL) == TRC_FAKE_LR);
+    BOOL entryFault = (exc.exception == TRC_EXC_BAD_ACCESS_TYPE) &&
+                      (exc.state.pc != 0) && (exc.state.pc >> 40) == 0 &&
+                      ((exc.state.pc & 0xFFFFFFFFFFULL) != TRC_FAKE_LR);
     TerminusProgress([NSString stringWithFormat:
-        @"APP rc entry exception=%u pc=0x%llx x0=0x%llx clean=%d",
-        exc.exception, exc.state.pc, exc.state.x[0], clean]);
-    if (exc.exception != TRC_EXC_BAD_ACCESS_TYPE || !clean) {
+        @"APP rc entry fault exc=%u pc=0x%llx sp=0x%llx lr=0x%llx ok=%d",
+        exc.exception, exc.state.pc, exc.state.sp, exc.state.lr, entryFault]);
+    if (!entryFault) {
         if (TerminusRCClearInMachException(thread)) {
-            TerminusThreadState st = TerminusRCThreadStateFromSaved(&orig);
-            st.x[0] = 0;
-            TerminusRCReplyRaw(&exc, &st);
+            TerminusThreadState rst = TerminusRCThreadStateFromSaved(&orig);
+            rst.x[0] = 0;
+            TerminusRCReplyRaw(&exc, &rst);
         }
         if (detail) {
-            *detail = [NSString stringWithFormat:@"unexpected exception %u pc=0x%llx x0=0x%llx",
-                exc.exception, exc.state.pc, exc.state.x[0]];
+            *detail = [NSString stringWithFormat:@"unexpected entry fault %u pc=0x%llx sp=0x%llx",
+                exc.exception, exc.state.pc, exc.state.sp];
         }
         return NO;
     }
-    s->pending = exc;
+
+    // Reply with the full state; the kernel re-signs pc/lr/cpsr/x16/x17.
+    TerminusThreadState st = exc.state;
+    st.pc = firstFn;
+    st.lr = TRC_FAKE_LR;
+    st.sp = orig.sp;
+    st.fp = orig.fp;
+    st.x[0] = 0;
+    st.flags = 0;
+    if (!TerminusRCClearInMachException(thread)) {
+        if (detail) *detail = @"clear TH_IN_MACH_EXCEPTION failed";
+        return NO;
+    }
+    TerminusRCReplyRaw(&exc, &st);
+    TerminusProgress([NSString stringWithFormat:
+        @"APP rc entry reply sent pc=0x%llx lr=0x%llx sp=0x%llx",
+        st.pc, st.lr, st.sp]);
+
+    TerminusExceptionMessage exc2;
+    if (!TerminusRCWaitException(s->exPort, &exc2, timeoutMs)) {
+        if (detail) *detail = @"no exception after entry reply";
+        return NO;
+    }
+    BOOL clean = ((exc2.state.pc & 0xFFFFFFFFFFULL) == TRC_FAKE_LR) &&
+                 (exc2.exception == TRC_EXC_BAD_ACCESS_TYPE);
+    TerminusProgress([NSString stringWithFormat:
+        @"APP rc entry exception=%u pc=0x%llx x0=0x%llx clean=%d",
+        exc2.exception, exc2.state.pc, exc2.state.x[0], clean]);
+    if (!clean) {
+        if (TerminusRCClearInMachException(thread)) {
+            TerminusThreadState rst = TerminusRCThreadStateFromSaved(&orig);
+            rst.x[0] = 0;
+            TerminusRCReplyRaw(&exc2, &rst);
+        }
+        if (detail) {
+            *detail = [NSString stringWithFormat:@"unexpected exception %u pc=0x%llx x0=0x%llx",
+                exc2.exception, exc2.state.pc, exc2.state.x[0]];
+        }
+        return NO;
+    }
+    s->pending = exc2;
     s->havePending = YES;
     return YES;
 }
