@@ -1724,9 +1724,9 @@ void *boomerang_server(struct boomerang_info *info)
     //    BaseBin binary, so it only executes after this succeeds.
     uint64_t tcRootSymbol = ksymbol_txm(txm_trustcache_root);
     // iOS 18.1+ removed the trustcache size field and iOS 18.4+ removed the prev
-    // pointer, so on iOS 26/27 nextptr (offset 0) and size (offset 0) are valid
-    // zeros. Only the root, the file pointer offset and the struct size must be
-    // sane.
+    // pointer. On iOS 27 the TXM trustcache list node is 0x20 bytes:
+    // +0x00 next, +0x08 type (u8) / flags (u8), +0x10 size, +0x18 data pointer.
+    // Only the root, the file pointer offset and the struct size must be sane.
     BOOL tcLayoutOK = tcRootSymbol != 0 && ksizeof(trustcache) >= sizeof(uint64_t) &&
         koffsetof(trustcache, fileptr) != 0 &&
         koffsetof(trustcache, fileptr) <= ksizeof(trustcache) - sizeof(uint64_t) &&
@@ -1740,19 +1740,48 @@ void *boomerang_server(struct boomerang_info *info)
         return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: trustcache layout is incomplete (root=0x%llx next=0x%llx file=0x%llx size=0x%llx struct=0x%llx)", tcRootSymbol, koffsetof(trustcache, nextptr), koffsetof(trustcache, fileptr), koffsetof(trustcache, size), ksizeof(trustcache)]];
     }
 
-    // Probe the trustcache list the same way libjailbreak walks it:
+    // Probe the TXM trustcache lists the same way libjailbreak walks them:
     // *(txm_trustcache_root + 0x20) is the list object and its first word is the
-    // head pointer.
-    uint64_t tcListObject = 0, tcListHead = 0, tcHeadNext = 0, tcHeadFile = 0;
-    BOOL tcListProbeOK = TerminusCheckedRead(tcRootSymbol + 0x20, &tcListObject, sizeof(tcListObject)) && tcListObject != 0 &&
-        TerminusCheckedRead(tcListObject, &tcListHead, sizeof(tcListHead)) && tcListHead != 0;
+    // head of the list used for dynamically loaded trustcaches. Dump the raw
+    // node words of the first few entries so the iOS 27 layout is visible in the
+    // log, and only upload when at least one node matches the expected layout.
+    uint64_t tcL0Head = 0, tcL1Head = 0, tcListObject = 0, tcL2Head = 0, tcL3Head = 0;
+    TerminusCheckedRead(tcRootSymbol + 0x10, &tcL0Head, sizeof(tcL0Head));
+    TerminusCheckedRead(tcRootSymbol + 0x18, &tcL1Head, sizeof(tcL1Head));
+    BOOL tcListProbeOK = TerminusCheckedRead(tcRootSymbol + 0x20, &tcListObject, sizeof(tcListObject)) && tcListObject != 0;
     if (tcListProbeOK) {
-        TerminusCheckedRead(tcListHead + koffsetof(trustcache, nextptr), &tcHeadNext, sizeof(tcHeadNext));
-        TerminusCheckedRead(tcListHead + koffsetof(trustcache, fileptr), &tcHeadFile, sizeof(tcHeadFile));
+        TerminusCheckedRead(tcListObject, &tcL2Head, sizeof(tcL2Head));
+        TerminusCheckedRead(tcListObject + 8, &tcL3Head, sizeof(tcL3Head));
     }
     TerminusProgress([NSString stringWithFormat:
-        @"APP rootenv tc list ok=%d object=0x%llx head=0x%llx next=0x%llx file=0x%llx",
-        tcListProbeOK, tcListObject, tcListHead, tcHeadNext, tcHeadFile]);
+        @"APP rootenv tc lists ok=%d root=0x%llx l0=0x%llx l1=0x%llx obj=0x%llx l2=0x%llx l3=0x%llx",
+        tcListProbeOK, tcRootSymbol, tcL0Head, tcL1Head, tcListObject, tcL2Head, tcL3Head]);
+    BOOL tcLayoutMatches = NO;
+    uint64_t tcCursor = tcL2Head;
+    for (int tcIndex = 0; tcIndex < 4 && tcCursor != 0; tcIndex++) {
+        if ((tcCursor & 7) != 0 || ((tcCursor | 0x0f00000000000000ULL) & 0xffff800000000000ULL) != 0xffff800000000000ULL) break;
+        uint64_t words[4] = {0};
+        if (!TerminusCheckedRead(tcCursor, words, sizeof(words))) break;
+        uint64_t type = words[1] & 0xff;
+        uint64_t flags = (words[1] >> 8) & 0xff;
+        uint64_t size = words[2];
+        uint64_t ptr = words[3];
+        uint32_t version = 0xffffffff;
+        BOOL ptrReadable = ptr != 0 && (ptr & 3) == 0 &&
+            ((ptr | 0x0f00000000000000ULL) & 0xffff800000000000ULL) == 0xffff800000000000ULL &&
+            TerminusCheckedRead(ptr, &version, sizeof(version));
+        TerminusProgress([NSString stringWithFormat:
+            @"APP rootenv tc node%d addr=0x%llx next=0x%llx hdr=0x%llx type=0x%llx flags=0x%llx size=0x%llx ptr=0x%llx ptrread=%d version=%u",
+            tcIndex, tcCursor, words[0], words[1], type, flags, size, ptr, ptrReadable, version]);
+        if (type >= 1 && type <= 0x1b && size != 0 && ptrReadable && version <= 3) {
+            tcLayoutMatches = YES;
+        }
+        tcCursor = words[0];
+    }
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv tc layout matches=%d", tcLayoutMatches]);
+    if (!tcLayoutMatches) {
+        return [self terminusEnvironmentError:@"Terminus: the TXM trustcache list does not match the expected iOS 27 node layout"];
+    }
     trustcache_file_v1 *basebinTcFile = NULL;
     if (trustcache_file_build_from_path(tcPath.fileSystemRepresentation, &basebinTcFile) != 0) {
         return [self terminusEnvironmentError:@"Terminus: building the BaseBin trustcache from the staged copy failed"];

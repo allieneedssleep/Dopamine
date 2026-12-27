@@ -642,6 +642,14 @@ void jbinfo_initialize_hardcoded_offsets(void)
 																			// vm_page
 																			gSystemInfo.kernelStruct.vm_page.pv_head = 0x30;
 																			gSystemInfo.kernelStruct.vm_page.struct_size = 0x40;
+
+																			// trustcache (TXM trustcache list node, iOS 27)
+																			gSystemInfo.kernelStruct.trustcache.nextptr     = 0x0;
+																			gSystemInfo.kernelStruct.trustcache.prevptr     = 0x0;
+																			gSystemInfo.kernelStruct.trustcache.type        = 0x8;
+																			gSystemInfo.kernelStruct.trustcache.size        = 0x10;
+																			gSystemInfo.kernelStruct.trustcache.fileptr     = 0x18;
+																			gSystemInfo.kernelStruct.trustcache.struct_size = 0x20;
 																		}
 																	}
 																}

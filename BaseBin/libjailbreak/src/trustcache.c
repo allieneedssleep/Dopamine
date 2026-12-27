@@ -7,6 +7,40 @@
 #include "info.h"
 #include "primitives.h"
 
+// On iOS 27 the TXM trustcache list node is 0x20 bytes:
+//   +0x00 next, +0x08 type (u8) / flags (u8), +0x10 size, +0x18 data pointer
+// The walkers below must not dereference a link or data pointer without a
+// sanity check, otherwise a bad value traps the kernel.
+
+static bool _trustcache_kptr_range(uint64_t addr)
+{
+	if (!addr) return false;
+	uint64_t normalized = addr | 0x0f00000000000000ULL;
+	return (normalized & 0xffff800000000000ULL) == 0xffff800000000000ULL;
+}
+
+static bool _trustcache_kptr_valid(uint64_t addr)
+{
+	return (addr & 7) == 0 && _trustcache_kptr_range(addr);
+}
+
+static bool _trustcache_read64(uint64_t addr, uint64_t *out)
+{
+	if (!out || !_trustcache_kptr_valid(addr)) return false;
+	uint64_t value = 0;
+	if (kreadbuf(addr, &value, sizeof(value)) != 0) return false;
+	*out = value;
+	return true;
+}
+
+static bool _trustcache_file_kaddr_valid(uint64_t file)
+{
+	if ((file & 3) != 0 || !_trustcache_kptr_range(file)) return false;
+	uint32_t version = 0;
+	if (kreadbuf(file, &version, sizeof(version)) != 0) return false;
+	return version <= 3;
+}
+
 void _trustcache_file_init(trustcache_file_v1 *file)
 {
 	memset(file, 0, sizeof(*file));
@@ -22,13 +56,23 @@ void _trustcache_file_init(trustcache_file_v1 *file)
 uint64_t _trustcache_list_get_start(void)
 {
 	if (ksymbol(pmap_image4_trust_caches)) { // iOS <=15
-		return kread64(ksymbol(pmap_image4_trust_caches));
+		uint64_t start = 0;
+		if (!_trustcache_read64(ksymbol(pmap_image4_trust_caches), &start)) return 0;
+		return start;
 	}
 	else if (ksymbol(ppl_trust_cache_rt)) {  // iOS >=16, PPL
-		return kread64(kread64(ksymbol(ppl_trust_cache_rt) + 0x20));
+		uint64_t listObject = 0;
+		if (!_trustcache_read64(ksymbol(ppl_trust_cache_rt) + 0x20, &listObject)) return 0;
+		uint64_t start = 0;
+		if (!_trustcache_read64(listObject, &start)) return 0;
+		return start;
 	}
 	else if (ksymbol_txm(txm_trustcache_root)) { // iOS >=17, SPTM/TXM
-		return kread64(kread64(ksymbol_txm(txm_trustcache_root) + 0x20));
+		uint64_t listObject = 0;
+		if (!_trustcache_read64(ksymbol_txm(txm_trustcache_root) + 0x20, &listObject)) return 0;
+		uint64_t start = 0;
+		if (!_trustcache_read64(listObject, &start)) return 0;
+		return start;
 	}
 
 	return 0;
@@ -50,11 +94,15 @@ void _trustcache_list_set_start(uint64_t newStart)
 void _trustcache_list_enumerate(void (^enumerateBlock)(uint64_t tcKaddr, bool *stop))
 {
 	uint64_t curTC = _trustcache_list_get_start();
-	while(curTC != 0) {
+	int visited = 0;
+	while (curTC != 0 && visited++ < 256) {
+		if (!_trustcache_kptr_valid(curTC)) break;
 		bool stop = false;
 		enumerateBlock(curTC, &stop);
 		if (stop) break;
-		curTC = kread64(curTC + koffsetof(trustcache, nextptr));
+		uint64_t nextTC = 0;
+		if (!_trustcache_read64(curTC + koffsetof(trustcache, nextptr), &nextTC)) break;
+		curTC = nextTC;
 	}
 }
 
@@ -80,7 +128,11 @@ int trustcache_list_insert(uint64_t tcToInsert)
 		if (koffsetof(trustcache, prevptr)) {
 			kwrite64(tcToInsert + koffsetof(trustcache, prevptr), lastTC);
 		}
-		kwrite64(lastTC + koffsetof(trustcache, nextptr), tcToInsert);
+		if (kwrite64(lastTC + koffsetof(trustcache, nextptr), tcToInsert) != 0) return -1;
+		uint64_t readBack = 0;
+		if (!_trustcache_read64(lastTC + koffsetof(trustcache, nextptr), &readBack) || readBack != tcToInsert) {
+			return -1;
+		}
 	}
 	else {
 		uint64_t previousStartTC = _trustcache_list_get_start();
@@ -144,12 +196,15 @@ void _trustcache_file_sort(trustcache_file_v1 *file)
 bool _is_jb_trustcache(uint64_t tcKaddr)
 {
 	uint64_t jbTcFile = tcKaddr + offsetof(jb_trustcache, file);
-	uint64_t file = kread64(tcKaddr + koffsetof(trustcache, fileptr));
+	uint64_t file = 0;
+	if (!_trustcache_read64(tcKaddr + koffsetof(trustcache, fileptr), &file)) return false;
 	if (file == jbTcFile) {
 		// If there is exactly one 8-byte value between the kpage start and the trustcache file,
 		// Check if that matches against the JB_MAGIC
 		// This is a 100% accurate way of determining whether this entry is a jb_trustcache or not
-		return (kread64(tcKaddr + offsetof(jb_trustcache, magic)) == JB_MAGIC);
+		uint64_t magic = 0;
+		if (!_trustcache_read64(tcKaddr + offsetof(jb_trustcache, magic), &magic)) return false;
+		return magic == JB_MAGIC;
 	}
 	return false;
 }
@@ -311,9 +366,11 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 	// Check if there is already a TrustCache with the same UUID
 	__block uint64_t existingTcKaddr = 0;
 	_trustcache_list_enumerate(^(uint64_t tcKaddr, bool *stop) {
-		uint64_t tcFileKaddr = kread64(tcKaddr + koffsetof(trustcache, fileptr));
+		uint64_t tcFileKaddr = 0;
+		if (!_trustcache_read64(tcKaddr + koffsetof(trustcache, fileptr), &tcFileKaddr)) return;
+		if (!_trustcache_file_kaddr_valid(tcFileKaddr)) return;
 		uuid_t tcFileUUID;
-		kreadbuf(tcFileKaddr + offsetof(trustcache_file_v1, uuid), tcFileUUID, sizeof(tcFileUUID));
+		if (kreadbuf(tcFileKaddr + offsetof(trustcache_file_v1, uuid), tcFileUUID, sizeof(tcFileUUID)) != 0) return;
 		if (memcmp(tcFileUUID, tc->uuid, sizeof(tcFileUUID)) == 0) {
 			existingTcKaddr = tcKaddr;
 			*stop = true;
@@ -327,7 +384,10 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 			return -1;
 		}
 
-		uint64_t prevTcFile = kread64(existingTcKaddr + koffsetof(trustcache, fileptr));
+		uint64_t prevTcFile = 0;
+		if (!_trustcache_read64(existingTcKaddr + koffsetof(trustcache, fileptr), &prevTcFile) || !_trustcache_file_kaddr_valid(prevTcFile)) {
+			return -1;
+		}
 		uint32_t prevTcLength = kread32(prevTcFile + offsetof(trustcache_file_v1, length));
 		uint64_t prevTcSize = ksizeof(trustcache) + sizeof(trustcache_file_v1) + (prevTcLength * sizeof(trustcache_entry_v1));
 		if (prevTcSize == tcSize) {
@@ -429,7 +489,9 @@ int trustcache_file_build_from_path(const char *filePath, trustcache_file_v1 **t
 
 bool trustcache_contains_cdhash(uint64_t tcKaddr, cdhash_t CDHash)
 {
-	uint64_t tcFileKaddr = kread64(tcKaddr + koffsetof(trustcache, fileptr));
+	uint64_t tcFileKaddr = 0;
+	if (!_trustcache_read64(tcKaddr + koffsetof(trustcache, fileptr), &tcFileKaddr)) return false;
+	if (!_trustcache_file_kaddr_valid(tcFileKaddr)) return false;
 	uint32_t length = kread32(tcFileKaddr + offsetof(trustcache_file_v1, length));
 	if (length == 0) return false;
 
