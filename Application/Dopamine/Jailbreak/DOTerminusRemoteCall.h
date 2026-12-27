@@ -1330,10 +1330,14 @@ static BOOL TerminusRCLaunchdPayload(TerminusRCSession *s, NSString **detail)
     uint64_t setjmpFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "setjmp");
     if (!setjmpFn) setjmpFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "_setjmp");
     uint64_t openFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "open");
+    uint64_t fchmodFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "fchmod");
     uint64_t writeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "write");
+    uint64_t readFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "read");
     uint64_t closeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "close");
+    uint64_t memcmpFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "memcmp");
     if (!getuidFn || !geteuidFn || !getgidFn || !mallocFn || !setjmpFn ||
-        !openFn || !writeFn || !closeFn) {
+        !openFn || !fchmodFn || !writeFn || !readFn || !closeFn ||
+        !memcmpFn) {
         *detail = @"payload dlsym failed";
         return NO;
     }
@@ -1417,6 +1421,19 @@ static BOOL TerminusRCLaunchdPayload(TerminusRCSession *s, NSString **detail)
         *detail = [NSString stringWithFormat:@"open ret=0x%llx clean=%d", fd, clean];
         return NO;
     }
+    // open() is variadic and Darwin arm64 passes variadic arguments on the
+    // stack, so the 0644 register value above is ignored by libc.  fchmod()
+    // has two fixed register arguments and sets the mode for sure.
+    uint64_t fm = TerminusRCSessionCall(s, fchmodFn,
+        (uint64_t[]){ fd, 0644 }, 2, NULL, 0, 5000, &clean);
+    TerminusProgress([NSString stringWithFormat:
+        @"APP rc payload fchmod ret=0x%llx clean=%d", fm, clean]);
+    if (!clean || fm != 0) {
+        BOOL c2 = NO;
+        TerminusRCSessionCall(s, closeFn, (uint64_t[]){ fd }, 1, NULL, 0, 3000, &c2);
+        *detail = [NSString stringWithFormat:@"fchmod ret=0x%llx clean=%d", fm, clean];
+        return NO;
+    }
     uint64_t wr = TerminusRCSessionCall(s, writeFn,
         (uint64_t[]){ fd, buf + msgOff, (uint64_t)msgLen }, 3, NULL, 0, 5000, &clean);
     TerminusProgress([NSString stringWithFormat:
@@ -1431,21 +1448,61 @@ static BOOL TerminusRCLaunchdPayload(TerminusRCSession *s, NSString **detail)
         (uint64_t[]){ fd }, 1, NULL, 0, 5000, &clean);
     TerminusProgress([NSString stringWithFormat:@"APP rc payload close ret=0x%llx clean=%d", cl, clean]);
 
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:proofPath error:nil];
+    // Re-open and read the file inside launchd and compare the bytes, so the
+    // proof does not depend only on the sandboxed app's view of the file.
+    uint64_t rfd = TerminusRCSessionCall(s, openFn,
+        (uint64_t[]){ buf, 0 }, 2, NULL, 0, 5000, &clean);
+    uint64_t rn = 0;
+    uint64_t rcmp = ~0ULL;
+    if (clean && (int64_t)rfd >= 0) {
+        rn = TerminusRCSessionCall(s, readFn,
+            (uint64_t[]){ rfd, buf + 0x200, 0x40 }, 3, NULL, 0, 5000, &clean);
+        if (clean && rn == (uint64_t)msgLen) {
+            rcmp = TerminusRCSessionCall(s, memcmpFn,
+                (uint64_t[]){ buf + 0x200, buf + msgOff, (uint64_t)msgLen }, 3,
+                NULL, 0, 5000, &clean);
+        }
+        BOOL rcClean = NO;
+        TerminusRCSessionCall(s, closeFn, (uint64_t[]){ rfd }, 1, NULL, 0, 3000, &rcClean);
+    }
+    BOOL launchdReadOK = clean && (int64_t)rfd >= 0 &&
+        rn == (uint64_t)msgLen && rcmp == 0;
+    TerminusProgress([NSString stringWithFormat:
+        @"APP rc payload launchd readback fd=0x%llx n=0x%llx cmp=0x%llx ok=%d clean=%d",
+        rfd, rn, rcmp, launchdReadOK, clean]);
+
+    NSError *attrErr = nil;
+    NSError *readErr = nil;
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:proofPath error:&attrErr];
     unsigned int owner = [attrs[NSFileOwnerAccountID] unsignedIntValue];
-    NSString *proof = [NSString stringWithContentsOfFile:proofPath encoding:NSUTF8StringEncoding error:nil];
+    unsigned int mode = [attrs[NSFilePosixPermissions] unsignedIntValue];
+    unsigned long long fsize = [attrs[NSFileSize] unsignedLongLongValue];
+    NSString *proof = attrs ? [NSString stringWithContentsOfFile:proofPath
+        encoding:NSUTF8StringEncoding error:&readErr] : nil;
     NSString *flat = proof ? [proof stringByReplacingOccurrencesOfString:@"\n" withString:@" | "] : @"";
     if (flat.length > 160) flat = [flat substringToIndex:160];
+    NSString *want = [NSString stringWithUTF8String:msg];
+    BOOL contentOK = proof.length > 0 && proof.length == msgLen && [proof isEqualToString:want];
     TerminusProgress([NSString stringWithFormat:
-        @"APP rc payload proof owner=%u len=%lu content=%@", owner, (unsigned long)proof.length, flat]);
-    if (!attrs || owner != 0 || !proof.length) {
-        *detail = [NSString stringWithFormat:@"proof check failed owner=%u len=%lu",
-                   owner, (unsigned long)proof.length];
+        @"APP rc payload proof owner=%u mode=0%o size=%llu attrs=%d attrErr=%ld "
+         "readErr=%ld len=%lu match=%d content=%@",
+        owner, mode, fsize, attrs != nil, (long)attrErr.code,
+        (long)readErr.code, (unsigned long)proof.length, contentOK, flat]);
+    BOOL proofOK = launchdReadOK && attrs != nil && owner == 0 &&
+        (contentOK || (readErr != nil && fsize == (unsigned long long)msgLen));
+    if (!proofOK) {
+        *detail = [NSString stringWithFormat:
+            @"proof check failed owner=%u mode=0%o size=%llu launchdRead=%d "
+             "content=%d attrErr=%ld readErr=%ld",
+            owner, mode, fsize, launchdReadOK, contentOK,
+            (long)attrErr.code, (long)readErr.code];
         return NO;
     }
     *detail = [NSString stringWithFormat:
-        @"launchd RemoteCall wrote Documents/t.txt as uid 0 (owner=%u, %lu bytes; uid=0 euid=0 gid=%llu)",
-        owner, (unsigned long)proof.length, gid];
+        @"launchd RemoteCall wrote Documents/t.txt as uid 0 (owner=%u, mode=0%o, "
+         @"%llu bytes; launchd readback=%d; uid=0 euid=0 gid=%llu)",
+        owner, mode, fsize, launchdReadOK, gid];
     return YES;
 }
 
