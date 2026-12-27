@@ -90,7 +90,9 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
 #define TRC_MACH_MSG_TRAP_X16         0xffffffffffffffe1ULL
 #define TRC_SPILL_BYTES               80
 #define TRC_SPILL_STRIDE              0x50
-#define TRC_THREAD_WAIT_EVENT_OFF     0x10
+// struct thread starts with the runq/waitq link union; its priority queue
+// member (wait_prioq_links) is 24 bytes, so wait_event is at 0x18.
+#define TRC_THREAD_WAIT_EVENT_OFF     0x18
 #define TRC_WORKQ_SYSCALL_CODE        0x170ULL
 #define TRC_WORKQ_OPT_THREAD_RETURN   0x4ULL
 #define TRC_WORKQ_OPT_KEVENT_RETURN   0x40ULL
@@ -1230,14 +1232,28 @@ static int TerminusRCStartWakeThreads(void)
     return started;
 }
 
+static BOOL TerminusRCWorkqStackOK(const TerminusSavedState64 *ss, uint64_t sa)
+{
+    if (!ss || !sa) return NO;
+    if (sa >> 40) return NO;
+    if (sa & 0x3fff) return NO;
+    if (ss->sp <= sa) return NO;
+    uint64_t sdelta = ss->sp - sa;
+    return sdelta >= TRC_WORKQ_STACK_MIN_DELTA && sdelta <= TRC_WORKQ_STACK_TO_TOP;
+}
+
 // A parked workqueue worker waits on &uthread.uu_workq_stackaddr, and
-// thread.wait_event (thread+0x10) holds that address while it waits.  Read the
-// wait event, follow it to the stack address field, and check that the value
-// matches the parked stack pointer (stackaddr + 512K + 16K guard + 12K
-// pthread offset).  Also check that a workq_kernreturn svc is found near the
-// parked pc so the worker can be sent back into the syscall at stop.
+// thread.wait_event holds that address while it waits.  Read the wait event,
+// follow it to the stack address field, and check that the value matches the
+// parked stack pointer (stackaddr + 512K + 16K guard + 12K pthread offset).
+// If thread+0x18 is not the field, read the first 0x80 bytes of the thread and
+// look for a kernel pointer into this thread object whose value is a 16K
+// aligned user stack address just below the parked sp.  Also check that a
+// workq_kernreturn svc is found near the parked pc so the worker can be sent
+// back into the syscall at stop.
 static BOOL TerminusRCWorkqProbe(uint64_t thread, const TerminusSavedState64 *ss,
-                                 uint64_t *stackFieldOut, uint64_t *stackAddrOut)
+                                 uint64_t *stackFieldOut, uint64_t *stackAddrOut,
+                                 uint64_t *waitOffOut)
 {
     if (!TerminusRCPtrOK(thread) || !ss) return NO;
     if (ss->x[16] != TRC_WORKQ_SYSCALL_CODE) return NO;
@@ -1246,24 +1262,62 @@ static BOOL TerminusRCWorkqProbe(uint64_t thread, const TerminusSavedState64 *ss
                   opts == TRC_WORKQ_OPT_KEVENT_RETURN ||
                   opts == TRC_WORKQ_OPT_WORKLOOP_RETURN);
     if (!optOK) return NO;
+
+    uint64_t field = 0, stack = 0, off = 0;
     uint64_t wev = TerminusRCRead64(thread + TRC_THREAD_WAIT_EVENT_OFF);
     uint64_t udelta = wev - thread;
     BOOL wevOK = wev && TerminusRCPtrOK(wev) && wev > thread &&
                  udelta >= 0x400 && udelta <= 0x2000 && (wev & 7) == 0;
     uint64_t sa = wevOK ? TerminusRCRead64(wev) : 0;
-    uint64_t sdelta = ss->sp - sa;
-    BOOL saOK = wevOK && sa && (sa >> 40) == 0 && (sa & 0x3fff) == 0 &&
-                ss->sp > sa && sdelta >= TRC_WORKQ_STACK_MIN_DELTA &&
-                sdelta <= TRC_WORKQ_STACK_TO_TOP;
+    if (wevOK && TerminusRCWorkqStackOK(ss, sa)) {
+        field = wev;
+        stack = sa;
+        off = TRC_THREAD_WAIT_EVENT_OFF;
+    } else {
+        uint64_t hdr[16];
+        memset(hdr, 0, sizeof(hdr));
+        BOOL hdrOK = TerminusRCRead(thread, hdr, sizeof(hdr));
+        uint64_t diagOff = 0, diagPtr = 0, diagVal = 0;
+        if (hdrOK) {
+            for (int i = 0; i < 16; i++) {
+                uint64_t p = hdr[i];
+                if (!TerminusRCPtrOK(p) || p <= thread) continue;
+                uint64_t d = p - thread;
+                if (d < 0x400 || d > 0x2000 || (p & 7)) continue;
+                uint64_t v = TerminusRCRead64(p);
+                if (!diagPtr) { diagOff = (uint64_t)i * 8; diagPtr = p; diagVal = v; }
+                if (TerminusRCWorkqStackOK(ss, v)) {
+                    field = p;
+                    stack = v;
+                    off = (uint64_t)i * 8;
+                    break;
+                }
+            }
+        }
+        if (!field) {
+            TerminusThreadState tmp;
+            uint64_t svc = 0;
+            BOOL retOK = TerminusRCWorkqReturnState(ss, &tmp, &svc);
+            TerminusProgress([NSString stringWithFormat:
+                @"APP rc wq miss t=0x%llx opts=0x%llx wev=0x%llx udelta=0x%llx sp=0x%llx hdr=%d "
+                @"h0=0x%llx h1=0x%llx h2=0x%llx h3=0x%llx candOff=0x%llx ptr=0x%llx val=0x%llx svc=0x%llx retok=%d",
+                thread, opts, wev, udelta, ss->sp, hdrOK, hdr[0], hdr[1], hdr[2], hdr[3],
+                diagOff, diagPtr, diagVal, svc, retOK]);
+            return NO;
+        }
+    }
+
     TerminusThreadState tmp;
     uint64_t svc = 0;
     BOOL retOK = TerminusRCWorkqReturnState(ss, &tmp, &svc);
+    uint64_t sdelta = ss->sp - stack;
     TerminusProgress([NSString stringWithFormat:
-        @"APP rc wq probe t=0x%llx opts=0x%llx wev=0x%llx udelta=0x%llx sa=0x%llx sdelta=0x%llx saok=%d svc=0x%llx retok=%d",
-        thread, opts, wev, udelta, sa, sdelta, saOK, svc, retOK]);
-    if (!saOK || !retOK) return NO;
-    if (stackFieldOut) *stackFieldOut = wev;
-    if (stackAddrOut) *stackAddrOut = sa;
+        @"APP rc wq probe t=0x%llx opts=0x%llx off=0x%llx field=0x%llx stack=0x%llx sdelta=0x%llx saok=1 svc=0x%llx retok=%d",
+        thread, opts, off, field, stack, sdelta, svc, retOK]);
+    if (!retOK) return NO;
+    if (stackFieldOut) *stackFieldOut = field;
+    if (stackAddrOut) *stackAddrOut = stack;
+    if (waitOffOut) *waitOffOut = off;
     return YES;
 }
 
@@ -1426,6 +1480,7 @@ static BOOL TerminusRCRunLaunchd(uint64_t launchdProc, uint64_t launchdTask, NSS
         int candIdx[8];
         int nCand = 0;
         uint64_t cTro[8] = {0}, cAddr[8] = {0}, cField[8] = {0}, cStack[8] = {0};
+        uint64_t cOff[8] = {0};
         TerminusSavedState64 cState[8];
         for (int i = 0; i < n; i++) {
             uint64_t t = threads[i];
@@ -1435,8 +1490,9 @@ static BOOL TerminusRCRunLaunchd(uint64_t launchdProc, uint64_t launchdTask, NSS
             memset(&ss, 0, sizeof(ss));
             NSString *why = nil;
             BOOL ssOK = t ? TerminusRCSavedStateRead(t, &ssAddr, &ss, &why) : NO;
-            uint64_t field = 0, stack = 0;
-            BOOL wq = (t && tro && ssOK) ? TerminusRCWorkqProbe(t, &ss, &field, &stack) : NO;
+            uint64_t field = 0, stack = 0, fieldOff = 0;
+            BOOL wq = (t && tro && ssOK) ?
+                TerminusRCWorkqProbe(t, &ss, &field, &stack, &fieldOff) : NO;
             TerminusProgress([NSString stringWithFormat:
                 @"APP rc lthread n=%d t=0x%llx tro=0x%llx state=%d addr=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x16=0x%llx cpsr=0x%x wq=%d field=0x%llx stack=0x%llx",
                 i, t, tro, ssOK, ssAddr, ss.pc, ss.lr, ss.sp, ss.x[0], ss.x[1], ss.x[2],
@@ -1447,6 +1503,7 @@ static BOOL TerminusRCRunLaunchd(uint64_t launchdProc, uint64_t launchdTask, NSS
                 cAddr[nCand] = ssAddr;
                 cField[nCand] = field;
                 cStack[nCand] = stack;
+                cOff[nCand] = fieldOff;
                 cState[nCand] = ss;
                 nCand++;
             }
@@ -1461,11 +1518,12 @@ static BOOL TerminusRCRunLaunchd(uint64_t launchdProc, uint64_t launchdTask, NSS
             uint64_t tro = cTro[a];
             uint64_t field = cField[a];
             uint64_t stack = cStack[a];
+            uint64_t off = cOff[a];
             uint64_t ssAddr = cAddr[a];
             TerminusSavedState64 ss = cState[a];
             TerminusProgress([NSString stringWithFormat:
-                @"APP rc launchd attempt=%d round=%d idx=%d t=0x%llx tro=0x%llx field=0x%llx stack=0x%llx",
-                attempt, round, idx, t, tro, field, stack]);
+                @"APP rc launchd attempt=%d round=%d idx=%d t=0x%llx tro=0x%llx off=0x%llx field=0x%llx stack=0x%llx",
+                attempt, round, idx, t, tro, off, field, stack]);
 
             gTerminusRCStackField = 0;
             gTerminusRCStackOrig = 0;
@@ -1476,7 +1534,7 @@ static BOOL TerminusRCRunLaunchd(uint64_t launchdProc, uint64_t launchdTask, NSS
                     TerminusProgress(@"APP rc arm stale tro");
                     return NO;
                 }
-                if (TerminusRCRead64(t + TRC_THREAD_WAIT_EVENT_OFF) != field) {
+                if (TerminusRCRead64(t + off) != field) {
                     TerminusProgress(@"APP rc arm stale wait event");
                     return NO;
                 }
