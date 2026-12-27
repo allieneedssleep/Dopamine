@@ -38,7 +38,8 @@
 //   - arm_saved_state64: flavor 0x15 at 0x0, x0 at 0x8, lr at 0xf8, sp at 0x100,
 //     pc at 0x108, cpsr at 0x110, size 0x130
 //   - thread_set_exception_ports_internal returns after lck_mtx_lock_slow at
-//     static 0xfffffff00ac37838; x27 is spilled at fp-0x48
+//     live static 0xfffffff00ac3f838 (the local kinner.macho build is 0x8000
+//     lower); lck_mtx_lock_slow spills its x27 at fp-0x48
 
 #ifndef DOTERMINUS_REMOTE_CALL_H
 #define DOTERMINUS_REMOTE_CALL_H
@@ -62,7 +63,7 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
 #define TRC_THREAD_CTID_OFF           0x4f0
 #define TRC_TRO_TASK_OFF              0x28
 #define TRC_TRO_EXC_ACTIONS_OFF       0x30
-#define TRC_LR_AFTER_MTX_LOCK         0xfffffff00ac37838ULL
+#define TRC_LR_AFTER_MTX_LOCK         0xfffffff00ac3f838ULL
 #define TRC_MTX_X27_SPILL_FROM_FP     (-0x48)
 #define TRC_TH_IN_MACH_EXCEPTION      0x8000
 #define TRC_DISABLE_USER_JOP          0x1
@@ -387,6 +388,17 @@ static BOOL TerminusRCLooksLikeLr(uint64_t v, uint64_t wantLr)
     return TerminusRCUnpac(v) == wantLr;
 }
 
+// YES when addr is a kernel text address right after a BL or BLR.
+static BOOL TerminusRCIsCallReturn(uint64_t addr)
+{
+    if (!TerminusRCPtrOK(addr) || (addr & 3)) return NO;
+    uint32_t insn = 0;
+    if (!TerminusRCRead(addr - 4, &insn, 4)) return NO;
+    if ((insn & 0xFC000000U) == 0x94000000U) return YES; // bl
+    if ((insn & 0xFFFFFC1FU) == 0xD63F0000U) return YES; // blr
+    return NO;
+}
+
 // Find the saved x27 (the dummy thread_ro fetched by
 // thread_set_exception_ports_internal before it blocked on the mutex) on the
 // call thread's kernel stack.  The first pass walks the frame pointer chain
@@ -425,6 +437,13 @@ static uint64_t TerminusRCFindSpilledTro(uint64_t kstack, uint64_t dummyTro, BOO
                 fp + TRC_MTX_X27_SPILL_FROM_FP]);
             return fp + TRC_MTX_X27_SPILL_FROM_FP;
         }
+        uint64_t spill = TerminusRCRead64(fp + TRC_MTX_X27_SPILL_FROM_FP);
+        if (spill == dummyTro) {
+            TerminusProgress([NSString stringWithFormat:
+                @"APP rc walk tro frame=%d fp=0x%llx slot=0x%llx", i, fp,
+                fp + TRC_MTX_X27_SPILL_FROM_FP]);
+            return fp + TRC_MTX_X27_SPILL_FROM_FP;
+        }
         if (prev == fp) break;
         fp = prev;
     }
@@ -455,12 +474,14 @@ static uint64_t TerminusRCFindSpilledTro(uint64_t kstack, uint64_t dummyTro, BOO
                 troHits++;
                 uint64_t fpCand = a + 0x48;
                 uint64_t lrRawCand = TerminusRCRead64(fpCand + 8);
-                BOOL match = fpCand > sp && fpCand < kstack &&
-                    TerminusRCLooksLikeLr(lrRawCand, wantLr);
+                uint64_t lrCand = TerminusRCUnpac(lrRawCand);
+                BOOL inRange = fpCand > sp && fpCand < kstack;
+                BOOL match = inRange && TerminusRCLooksLikeLr(lrRawCand, wantLr);
+                BOOL callRet = inRange && TerminusRCIsCallReturn(lrCand);
                 TerminusProgress([NSString stringWithFormat:
-                    @"APP rc scan tro hit at=0x%llx fp=0x%llx lr=0x%llx match=%d",
-                    a, fpCand, lrRawCand, match]);
-                if (match) return a;
+                    @"APP rc scan tro hit at=0x%llx fp=0x%llx lr=0x%llx match=%d callret=%d",
+                    a, fpCand, lrCand, match, callRet]);
+                if (match || callRet) return a;
             }
         }
     }
