@@ -368,7 +368,9 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 		kwrite64(tcKaddr + koffsetof(trustcache, type), 0x5);
 	}
 
-	trustcache_list_insert(tcKaddr);
+	// Surface a failed link (for example an unreachable list head) instead of
+	// reporting success for a trustcache the kernel never sees.
+	if (trustcache_list_insert(tcKaddr) != 0) return -1;
 	return 0;
 }
 

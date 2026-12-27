@@ -1723,9 +1723,14 @@ void *boomerang_server(struct boomerang_info *info)
     // 2. Upload the BaseBin trustcache from the extracted copy. The helper is a
     //    BaseBin binary, so it only executes after this succeeds.
     uint64_t tcRootSymbol = ksymbol_txm(txm_trustcache_root);
-    BOOL tcLayoutOK = tcRootSymbol != 0 && ksizeof(trustcache) != 0 &&
-        koffsetof(trustcache, nextptr) != 0 && koffsetof(trustcache, fileptr) != 0 &&
-        koffsetof(trustcache, size) != 0;
+    // iOS 18.1+ removed the trustcache size field and iOS 18.4+ removed the prev
+    // pointer, so on iOS 26/27 nextptr (offset 0) and size (offset 0) are valid
+    // zeros. Only the root, the file pointer offset and the struct size must be
+    // sane.
+    BOOL tcLayoutOK = tcRootSymbol != 0 && ksizeof(trustcache) >= sizeof(uint64_t) &&
+        koffsetof(trustcache, fileptr) != 0 &&
+        koffsetof(trustcache, fileptr) <= ksizeof(trustcache) - sizeof(uint64_t) &&
+        koffsetof(trustcache, nextptr) <= ksizeof(trustcache) - sizeof(uint64_t);
     TerminusProgress([NSString stringWithFormat:
         @"APP rootenv tc layout root=0x%llx sptmargs=0x%llx next=0x%llx prev=0x%llx file=0x%llx size=0x%llx type=0x%llx struct=0x%llx ok=%d",
         tcRootSymbol, ksymbol(SPTMArgs), koffsetof(trustcache, nextptr), koffsetof(trustcache, prevptr),
@@ -1734,6 +1739,20 @@ void *boomerang_server(struct boomerang_info *info)
     if (!tcLayoutOK) {
         return [self terminusEnvironmentError:[NSString stringWithFormat:@"Terminus: trustcache layout is incomplete (root=0x%llx next=0x%llx file=0x%llx size=0x%llx struct=0x%llx)", tcRootSymbol, koffsetof(trustcache, nextptr), koffsetof(trustcache, fileptr), koffsetof(trustcache, size), ksizeof(trustcache)]];
     }
+
+    // Probe the trustcache list the same way libjailbreak walks it:
+    // *(txm_trustcache_root + 0x20) is the list object and its first word is the
+    // head pointer.
+    uint64_t tcListObject = 0, tcListHead = 0, tcHeadNext = 0, tcHeadFile = 0;
+    BOOL tcListProbeOK = TerminusCheckedRead(tcRootSymbol + 0x20, &tcListObject, sizeof(tcListObject)) && tcListObject != 0 &&
+        TerminusCheckedRead(tcListObject, &tcListHead, sizeof(tcListHead)) && tcListHead != 0;
+    if (tcListProbeOK) {
+        TerminusCheckedRead(tcListHead + koffsetof(trustcache, nextptr), &tcHeadNext, sizeof(tcHeadNext));
+        TerminusCheckedRead(tcListHead + koffsetof(trustcache, fileptr), &tcHeadFile, sizeof(tcHeadFile));
+    }
+    TerminusProgress([NSString stringWithFormat:
+        @"APP rootenv tc list ok=%d object=0x%llx head=0x%llx next=0x%llx file=0x%llx",
+        tcListProbeOK, tcListObject, tcListHead, tcHeadNext, tcHeadFile]);
     trustcache_file_v1 *basebinTcFile = NULL;
     if (trustcache_file_build_from_path(tcPath.fileSystemRepresentation, &basebinTcFile) != 0) {
         return [self terminusEnvironmentError:@"Terminus: building the BaseBin trustcache from the staged copy failed"];
