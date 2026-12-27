@@ -43,6 +43,8 @@
 #import "spawn.h"
 #import "clock_alarm.h"
 #import <IOSurface/IOSurfaceRef.h>
+#import <mach/mach_port.h>
+#import "../../../BaseBin/libjailbreak/vendor/terminus/krw.h"
 int posix_spawnattr_set_registered_ports_np(posix_spawnattr_t * __restrict attr, mach_port_t portarray[], uint32_t count);
 
 #define kCFPreferencesNoContainer CFSTR("kCFPreferencesNoContainer")
@@ -809,6 +811,8 @@ done:
     return info;
 }
 
+#import "DOTerminusRemoteCall.h"
+
 @implementation DOJailbreaker
 
 - (int)acquireAppBulkSession
@@ -1241,18 +1245,23 @@ done:
     uint64_t diagLaunchdTask = launchdProc ? proc_task(launchdProc) : 0;
     TerminusRunReadOnlyDiagnosticsV2(diagSelfTask, diagLaunchdTask);
 
-    NSString *bridgeResult = [self acquireTerminusLaunchdTaskPort];
-    BOOL haveTaskPort = gTerminusLaunchdTaskPort != MACH_PORT_NULL;
-
-    TerminusProgress([NSString stringWithFormat:
-        @"APP elevate blocked reason=ro-cred-zones taskport=%d", haveTaskPort]);
-    NSString *message = haveTaskPort ?
-        [NSString stringWithFormat:
-            @"Terminus: %@. uid/unsandbox/platformize is still blocked: ucred, proc_ro and the sandbox label are in SPRR read-only zones. uid=%u status=0x%x (%.2fs)",
-            bridgeResult, getuid(), statusFlags, NSProcessInfo.processInfo.systemUptime - elevateStart] :
-        [NSString stringWithFormat:
-            @"Terminus: cannot elevate. ucred, proc_ro (which holds the code-sign flags) and the sandbox label are in SPRR read-only zones on this kernel. %@. uid=%u status=0x%x (%.2fs)",
-            bridgeResult, getuid(), statusFlags, NSProcessInfo.processInfo.systemUptime - elevateStart];
+    TerminusProgress(@"APP elevate rc begin");
+    NSString *rcDetail = @"";
+    BOOL rcOK = TerminusRunWritableRemoteCall(launchdProc, diagLaunchdTask, &rcDetail);
+    NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - elevateStart;
+    if (rcOK) {
+        TerminusProgress([NSString stringWithFormat:@"APP elevate rc PASS (%@)", rcDetail]);
+        NSString *message = [NSString stringWithFormat:
+            @"Terminus: root reachable with writable-only kernel writes (launchd uid=0 shell). %@. No read-only zone was written. The app itself is still uid=%u status=0x%x. (%.2fs)",
+            rcDetail, getuid(), statusFlags, elapsed];
+        NSLog(@"[Terminus] %@", message);
+        [[DOUIManager sharedInstance] sendLog:message debug:NO];
+        return nil;
+    }
+    TerminusProgress([NSString stringWithFormat:@"APP elevate rc FAIL reason=ro-cred-zones detail=%@", rcDetail]);
+    NSString *message = [NSString stringWithFormat:
+        @"Terminus: cannot elevate. ucred, proc_ro (which holds the code-sign flags) and the sandbox label are in SPRR read-only zones on this kernel. Writable-only RemoteCall to launchd failed (%@). uid=%u status=0x%x (%.2fs)",
+        rcDetail, getuid(), statusFlags, elapsed];
     NSLog(@"[Terminus] %@", message);
     [[DOUIManager sharedInstance] sendLog:message debug:NO];
     return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey: message}];
@@ -1507,7 +1516,11 @@ done:
             NSLog(@"[Terminus] %@", line);
             [[DOUIManager sharedInstance] sendLog:line debug:NO];
         }
-        if (developer_mode_storage) {
+        if (developer_mode_storage && terminusDirect) {
+            TerminusProgress([NSString stringWithFormat:
+                @"APP devmode write skipped (writable-only) storage=0x%llx", developer_mode_storage]);
+        }
+        if (developer_mode_storage && !terminusDirect) {
             int devModeWrite = kwrite8(developer_mode_storage, 1);
             if (terminusDirect) {
                 TerminusProgress([NSString stringWithFormat:@"APP devmode write=%d", devModeWrite]);
@@ -1797,6 +1810,12 @@ void *boomerang_server(struct boomerang_info *info)
 - (NSError *)cleanUpPostExploitation
 {
     if (@available(iOS 17.0, *)) {
+        if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+            // The app credential was never changed. ucred is in an SPRR
+            // read-only zone on this kernel, so these stores would panic.
+            TerminusProgress(@"APP post-exploit restore skipped (writable-only)");
+            return nil;
+        }
         [self acquireAppBulkSession];
         @try {
             TerminusProgress(@"APP post-exploit restore begin");
