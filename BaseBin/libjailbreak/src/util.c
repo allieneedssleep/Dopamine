@@ -759,6 +759,10 @@ void proc_allow_all_syscalls(uint64_t proc)
 
 void proc_remove_msg_filter(uint64_t proc)
 {
+	// Terminus direct mode: t_flags_ro lives in proc_ro, an SPRR read-only
+	// zone on this kernel, storing to it would panic.
+	if (jbinfo(usesTerminusDirect)) return;
+
 	if (__builtin_available(iOS 16.0, *)) {
 		#define TFRO_FILTER_MSG                 0x00004000
 

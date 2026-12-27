@@ -7,6 +7,9 @@
 #include <xpc/xpc.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 struct system_info gSystemInfo = { 0 };
 
@@ -683,6 +686,161 @@ xpc_object_t jbinfo_get_serialized(void)
 	xpc_object_t systemInfo = xpc_dictionary_create_empty();
 	SYSTEM_INFO_SERIALIZE(systemInfo);
 	return systemInfo;
+}
+
+// Terminus direct mode: the app cannot hand the system info to launchdhook
+// over a Mach port, so it writes it into a text file that the root helper
+// copies into the jailbreak root. One line per component:
+//   S <hex UTF-8 bytes>   U <hex uint64>   D <hex double bits>   B <0|1>
+
+static void _jbinfo_file_write_str(FILE *file, const char *name, const char *string)
+{
+	if (!string) return;
+	fprintf(file, "S %s ", name);
+	for (const unsigned char *cursor = (const unsigned char *)string; *cursor; cursor++) {
+		fprintf(file, "%02x", *cursor);
+	}
+	fputc('\n', file);
+}
+
+static void _jbinfo_file_write_u64(FILE *file, const char *name, uint64_t value)
+{
+	fprintf(file, "U %s %llx\n", name, (unsigned long long)value);
+}
+
+static void _jbinfo_file_write_double(FILE *file, const char *name, double value)
+{
+	uint64_t bits = 0;
+	memcpy(&bits, &value, sizeof(bits));
+	fprintf(file, "D %s %llx\n", name, (unsigned long long)bits);
+}
+
+static void _jbinfo_file_write_bool(FILE *file, const char *name, bool value)
+{
+	fprintf(file, "B %s %d\n", name, value ? 1 : 0);
+}
+
+#define JBINFO_FILE_WRITE_GENERIC(file, name, value) _Generic((value), \
+	char *: _jbinfo_file_write_str, \
+	const char *: _jbinfo_file_write_str, \
+	uint64_t: _jbinfo_file_write_u64, \
+	uint32_t: _jbinfo_file_write_u64, \
+	double: _jbinfo_file_write_double, \
+	bool: _jbinfo_file_write_bool \
+)((file), (name), (value))
+
+#define JBINFO_FILE_WRITE_COMPONENT(file, name) JBINFO_FILE_WRITE_GENERIC((file), #name, gSystemInfo.name)
+
+int jbinfo_serialize_to_file(const char *path)
+{
+	if (!path || !path[0]) return -1;
+	FILE *file = fopen(path, "w");
+	if (!file) return -1;
+	SYSTEM_INFO_ITERATE(file, JBINFO_FILE_WRITE_COMPONENT);
+	int result = (fflush(file) == 0 && ferror(file) == 0) ? 0 : -1;
+	fclose(file);
+	return result;
+}
+
+typedef struct {
+	char type;
+	char name[192];
+	char hex[4096];
+	uint64_t value;
+} JBInfoFileEntry;
+
+static void _jbinfo_file_set_str(void *target, uint64_t value, const char *hex)
+{
+	char **stringTarget = (char **)target;
+	if (!stringTarget) return;
+	if (*stringTarget) free(*stringTarget);
+	*stringTarget = NULL;
+	if (!hex) return;
+	size_t length = strlen(hex) / 2;
+	char *string = malloc(length + 1);
+	if (!string) return;
+	for (size_t i = 0; i < length; i++) {
+		unsigned int byte = 0;
+		sscanf(hex + i * 2, "%2x", &byte);
+		string[i] = (char)byte;
+	}
+	string[length] = 0;
+	*stringTarget = string;
+}
+
+static void _jbinfo_file_set_u64(void *target, uint64_t value, const char *hex)
+{
+	if (target) *(uint64_t *)target = value;
+}
+
+static void _jbinfo_file_set_u32(void *target, uint64_t value, const char *hex)
+{
+	if (target) *(uint32_t *)target = (uint32_t)value;
+}
+
+static void _jbinfo_file_set_double(void *target, uint64_t value, const char *hex)
+{
+	if (target) memcpy(target, &value, sizeof(value));
+}
+
+static void _jbinfo_file_set_bool(void *target, uint64_t value, const char *hex)
+{
+	if (target) *(bool *)target = value != 0;
+}
+
+#define JBINFO_FILE_SET_GENERIC(target, value, hex) _Generic(&(target), \
+	char **: _jbinfo_file_set_str, \
+	const char **: _jbinfo_file_set_str, \
+	uint64_t *: _jbinfo_file_set_u64, \
+	uint32_t *: _jbinfo_file_set_u32, \
+	double *: _jbinfo_file_set_double, \
+	bool *: _jbinfo_file_set_bool \
+)(&(target), (value), (hex))
+
+#define JBINFO_FILE_READ_COMPONENT(ctx, component) \
+	if (!strcmp((ctx)->name, #component)) { \
+		JBINFO_FILE_SET_GENERIC(gSystemInfo.component, (ctx)->value, (ctx)->hex); \
+	}
+
+int jbinfo_serialize_from_file(const char *path)
+{
+	if (!path || !path[0]) return -1;
+	FILE *file = fopen(path, "r");
+	if (!file) return -1;
+	char line[4352];
+	int applied = 0;
+	while (fgets(line, sizeof(line), file)) {
+		size_t length = strlen(line);
+		while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) line[--length] = 0;
+		if (length < 3 || line[1] != ' ') continue;
+		JBInfoFileEntry entry;
+		memset(&entry, 0, sizeof(entry));
+		entry.type = line[0];
+		char *nameStart = line + 2;
+		char *space = strchr(nameStart, ' ');
+		if (!space) continue;
+		size_t nameLength = (size_t)(space - nameStart);
+		if (nameLength == 0 || nameLength >= sizeof(entry.name)) continue;
+		memcpy(entry.name, nameStart, nameLength);
+		entry.name[nameLength] = 0;
+		const char *payload = space + 1;
+		if (entry.type == 'S') {
+			strlcpy(entry.hex, payload, sizeof(entry.hex));
+		}
+		else if (entry.type == 'U' || entry.type == 'D') {
+			entry.value = strtoull(payload, NULL, 16);
+		}
+		else if (entry.type == 'B') {
+			entry.value = strtoull(payload, NULL, 10);
+		}
+		else {
+			continue;
+		}
+		SYSTEM_INFO_ITERATE(&entry, JBINFO_FILE_READ_COMPONENT)
+		applied++;
+	}
+	fclose(file);
+	return applied;
 }
 
 uint64_t get_vm_real_kernel_page_size(void)

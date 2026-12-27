@@ -7,6 +7,8 @@
 
 #import "DOEnvironmentManager.h"
 #import "DOBootstrapper+zstd.h"
+
+extern int DOTerminusAgentCommand(NSArray<NSString *> *arguments, NSDictionary **resultOut);
 #import "UIImage+JPEG2000.h"
 
 #import <sys/sysctl.h>
@@ -399,6 +401,13 @@ extern char **environ;
 
 - (int)spawnJbctlAsRootWithArgs:(NSArray *)args
 {
+    if ([self isTerminusDirectMode]) {
+        // The app stays uid 501; the root helper runs jbctl as uid 0.
+        NSMutableArray *command = [NSMutableArray arrayWithObject:@"jbctl"];
+        [command addObjectsFromArray:args];
+        NSDictionary *result = nil;
+        return DOTerminusAgentCommand(command, &result);
+    }
     bool needsLegacySolution = false;
     if (self.jailbrokenVersion) {
         needsLegacySolution = (strcmp(self.jailbrokenVersion.UTF8String, "3.0.5") < 0);
@@ -595,6 +604,10 @@ extern char **environ;
 
 - (void)setIDownloadEnabled:(BOOL)enabled needsUnsandbox:(BOOL)needsUnsandbox
 {
+    if ([self isTerminusDirectMode]) {
+        DOTerminusAgentCommand(@[@"exec", @"/var/jb/usr/bin/launchctl", enabled ? @"enable" : @"disable", @"system/com.opa334.Dopamine.idownloadd"], NULL);
+        return;
+    }
     void (^updateBlock)(void) = ^{
         if (enabled) {
             exec_cmd_trusted(JBROOT_PATH("/usr/bin/launchctl"), "enable", "system/com.opa334.Dopamine.idownloadd", NULL);

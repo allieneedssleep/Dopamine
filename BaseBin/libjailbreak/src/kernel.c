@@ -147,6 +147,10 @@ uint32_t proc_getcsflags(uint64_t proc)
 
 void proc_csflags_update(uint64_t proc, uint32_t flags)
 {
+	// Terminus direct mode: proc_ro lives in an SPRR read-only zone on this
+	// kernel, storing to it would panic. Leave the code signing flags alone.
+	if (jbinfo(usesTerminusDirect)) return;
+
 	if (gSystemInfo.kernelStruct.proc_ro.exists) {
 		uint64_t proc_ro = kread_ptr(proc + koffsetof(proc, proc_ro));
 		kwrite32(proc_ro + koffsetof(proc_ro, csflags), flags);

@@ -378,6 +378,10 @@ struct system_info {
 };
 
 extern struct system_info gSystemInfo;
+// Terminus direct mode: serialize gSystemInfo into a text file and load it back.
+// Both return 0 / >0 on success and -1 on failure.
+int jbinfo_serialize_to_file(const char *path);
+int jbinfo_serialize_from_file(const char *path);
 
 #define KERNEL_CONSTANTS_ITERATE(ctx, iterator) \
 	iterator(ctx, kernelConstant.slide); \

@@ -225,10 +225,10 @@ int systemwide_process_checkin(audit_token_t *processToken, char **rootPathOut, 
 	// Allow invalid pages
 	cs_allow_invalid(proc, fullyDebugged);
 
-	// Fix setuid
+	// Fix setuid (skipped in Terminus direct mode: ucred is read-only here)
 	struct stat sb;
 	if (stat(procPath, &sb) == 0) {
-		if (S_ISREG(sb.st_mode) && (sb.st_mode & (S_ISUID | S_ISGID))) {
+		if (!jbinfo(usesTerminusDirect) && S_ISREG(sb.st_mode) && (sb.st_mode & (S_ISUID | S_ISGID))) {
 			uint64_t ucred = proc_ucred(proc);
 
 			gid_t groups[NGROUPS_MAX];
@@ -291,8 +291,9 @@ int systemwide_process_checkin(audit_token_t *processToken, char **rootPathOut, 
 	// For the Dopamine app itself we want to give it a saved uid/gid of 0, unsandbox it and give it CS_PLATFORM_BINARY
 	// This is so that the buttons inside it can work when jailbroken, even if the app was not installed by TrollStore
 	else if (is_dopamine_app(procPath)) {
-		// platformize
-		proc_csflags_set(proc, CS_PLATFORM_BINARY);
+		// platformize (proc_csflags_set is a no-op in Terminus direct mode,
+		// the app stays uid 501 in a read-only credential zone)
+		if (!jbinfo(usesTerminusDirect)) proc_csflags_set(proc, CS_PLATFORM_BINARY);
 	}
 
 	xpc_object_t customTrustObj = xpc_copy_entitlement_for_token("jb.pmap_cs.custom_trust", processToken);
@@ -529,7 +530,8 @@ static int systemwide_persona_fix(audit_token_t *callerToken, int childPid, uid_
 
 	if (old_uid != uid || old_gid != gid) {
 		if (old_gid != gid) groups[0] = gid;
-		proc_ucred_update_content(childProc, childProcPath, uid, gid, uid, gid, groups);
+		// ucred is read-only in Terminus direct mode
+		if (!jbinfo(usesTerminusDirect)) proc_ucred_update_content(childProc, childProcPath, uid, gid, uid, gid, groups);
 	}
 
 	return 0;

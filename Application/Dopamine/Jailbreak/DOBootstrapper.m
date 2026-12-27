@@ -10,6 +10,8 @@
 #import "DOEnvironmentManager.h"
 #import "DOUIManager.h"
 #import <libjailbreak/info.h>
+
+extern int DOTerminusAgentCommand(NSArray<NSString *> *arguments, NSDictionary **resultOut);
 #import <libjailbreak/util.h>
 #import <libjailbreak/jbclient_xpc.h>
 #import <sys/mount.h>
@@ -471,6 +473,11 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
 
 - (int)installPackage:(NSString *)packagePath
 {
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        // The root helper trusts dpkg and runs it as uid 0; its maintainer
+        // scripts are covered by the injected systemhook exec hooks.
+        return DOTerminusAgentCommand(@[@"exec", @"/var/jb/usr/bin/dpkg", @"-i", packagePath], NULL);
+    }
     if (getuid() == 0) {
         return exec_cmd_trusted(JBROOT_PATH("/usr/bin/dpkg"), "-i", packagePath.fileSystemRepresentation, NULL);
     }
@@ -531,8 +538,67 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     return [installedVersion numericalVersionRepresentation] < [bundledVersion numericalVersionRepresentation];
 }
 
+// Terminus direct mode: the app is sandboxed and cannot see the jailbreak root,
+// so the root helper checks for prep_bootstrap.sh, runs it as root and reports
+// whether it ran. Bundled packages are then installed through the helper too.
+- (NSError *)finalizeBootstrapTerminusDirect
+{
+    NSDictionary *prepResult = nil;
+    int prepStatus = DOTerminusAgentCommand(@[@"prep"], &prepResult);
+    NSString *prepDetail = prepResult[@"DETAIL"] ?: @"";
+    if (prepStatus != 0) {
+        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"prep_bootstrap.sh returned %d (%@)\n", prepStatus, prepDetail]}];
+    }
+    if ([prepDetail hasPrefix:@"ran"]) {
+        [[DOUIManager sharedInstance] sendLog:@"Finalizing Bootstrap" debug:NO];
+        NSError *error = [self installPackageManagers];
+        if (error) return error;
+    }
+
+    BOOL shouldInstallLibroot = [self shouldInstallPackage:@"libroot-dopamine"];
+    BOOL shouldInstallLibkrw = [self shouldInstallPackage:@"libkrw0-dopamine"];
+    BOOL shouldInstallBasebinLink = [self shouldInstallPackage:@"dopamine-basebin-link"];
+    BOOL shouldInstallLaunchctl = NO;
+    if (__builtin_available(iOS 19.0, *)) {
+        shouldInstallLaunchctl = [self shouldInstallPackage:@"launchctl"];
+    }
+
+    if (shouldInstallLibroot || shouldInstallLibkrw || shouldInstallBasebinLink || shouldInstallLaunchctl) {
+        [[DOUIManager sharedInstance] sendLog:@"Updating Bundled Packages" debug:NO];
+
+        if (shouldInstallLaunchctl) {
+            NSString *launchctlPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"launchctl_1_1.2.0_iphoneos-arm64.deb"];
+            int r = [self installPackage:launchctlPath];
+            if (r != 0) return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install launchctl: %d\n", r]}];
+        }
+
+        if (shouldInstallLibroot) {
+            NSString *librootPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"libroot.deb"];
+            int r = [self installPackage:librootPath];
+            if (r != 0) return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install libroot: %d\n", r]}];
+        }
+
+        if (shouldInstallLibkrw) {
+            NSString *libkrwPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"libkrw-dopamine.deb"];
+            int r = [self installPackage:libkrwPath];
+            if (r != 0) return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install the libkrw plugin: %d\n", r]}];
+        }
+
+        if (shouldInstallBasebinLink) {
+            NSString *basebinLinkPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"basebin-link.deb"];
+            int r = [self installPackage:basebinLinkPath];
+            if (r != 0) return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install basebin link: %d\n", r]}];
+        }
+    }
+
+    return nil;
+}
+
 - (NSError *)finalizeBootstrap
 {
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        return [self finalizeBootstrapTerminusDirect];
+    }
     // Initial setup on first jailbreak
     if ([[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/prep_bootstrap.sh")]) {
         [[DOUIManager sharedInstance] sendLog:@"Finalizing Bootstrap" debug:NO];

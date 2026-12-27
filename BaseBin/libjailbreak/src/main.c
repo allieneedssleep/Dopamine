@@ -17,6 +17,29 @@ int jbclient_initialize_primitives_internal(bool physrwPTE)
 {
 	if (getuid() != 0) return -1;
 
+	// Terminus direct mode: launchdhook loads the serialized system info from
+	// the jailbreak root before calling this, there is no root XPC server to
+	// ask for it and no page-table handoff from the app. launchd runs Terminus
+	// itself with the slide the app recovered in this boot.
+	if (jbinfo(usesTerminusDirect)) {
+		if (getpid() == 1) {
+			char mark[256];
+			snprintf(mark, sizeof(mark),
+				"LAUNCHD boot constants base=0x%llx virt=0x%llx phys=0x%llx size=0x%llx ttep=0x%llx slide=0x%llx",
+				(unsigned long long)kconstant(base),
+				(unsigned long long)kconstant(virtBase),
+				(unsigned long long)kconstant(physBase),
+				(unsigned long long)kconstant(physSize),
+				(unsigned long long)kconstant(cpuTTEP),
+				(unsigned long long)kconstant(slide));
+			terminus_progress_mark(mark);
+			int r = terminus_init_for_launchd(kconstant(slide));
+			if (r != 0) terminus_progress_mark("LAUNCHD init failed");
+			return r == 0 ? 0 : -1;
+		}
+		return 0;
+	}
+
 	xpc_object_t xSystemInfo = NULL;
 	if (jbclient_root_get_sysinfo(&xSystemInfo) == 0) {
 		SYSTEM_INFO_DESERIALIZE(xSystemInfo);

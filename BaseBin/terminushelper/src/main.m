@@ -9,6 +9,10 @@
 //
 //  Usage: terminushelper setup <config path>
 //
+//  When setup succeeds the helper stays alive as a root agent and runs the
+//  commands the app writes into its Documents folder (inject, fakelib, jbctl,
+//  exec, exit).
+//
 
 #include <archive.h>
 #include <archive_entry.h>
@@ -26,7 +30,14 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <spawn.h>
 #include <unistd.h>
+#include <libjailbreak/libjailbreak.h>
+#include <libjailbreak/basebin_gen.h>
+#include <libjailbreak/signatures.h>
+
+extern char **environ;
 
 #define PREBOOT_PATH "/private/preboot"
 
@@ -45,6 +56,8 @@ struct hfs_mount_args {
 };
 
 static FILE *gLog = NULL;
+static char gDocs[PATH_MAX];
+static char gRootPath[PATH_MAX];
 
 static void TLog(const char *format, ...)
 {
@@ -722,9 +735,338 @@ static int SetupTerminus(const TerminusHelperConfig *config)
 		TLog("bootstrap already installed (%s)", installedMarker);
 	}
 
+	strlcpy(gRootPath, rootPath, sizeof(gRootPath));
+	strlcpy(gDocs, config->docs, sizeof(gDocs));
 	WriteResult(config, 0, resolvedHash, rootPath, "");
 	TLog("terminushelper done root=%s", rootPath);
 	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Root agent
+//
+// The app writes one command line into <docs>/terminus-agent.cmd (written to
+// .tmp first, then renamed). The helper removes the command file, runs it and
+// writes <docs>/terminus-agent.result with STATUS, DETAIL and CDHASH lines.
+// ---------------------------------------------------------------------------
+
+static int ParseCommandLine(char *line, char *argv[], int maxArgc)
+{
+	int argc = 0;
+	char *cursor = line;
+	while (*cursor && argc < maxArgc - 1) {
+		while (*cursor == ' ' || *cursor == '\t') cursor++;
+		if (!*cursor) break;
+		char *token = cursor;
+		char *out = cursor;
+		bool quoted = false;
+		while (*cursor) {
+			char c = *cursor;
+			if (c == '"') {
+				quoted = !quoted;
+				cursor++;
+				continue;
+			}
+			if (!quoted && (c == ' ' || c == '\t')) break;
+			*out++ = c;
+			cursor++;
+		}
+		char saved = *cursor;
+		*out = 0;
+		argv[argc++] = token;
+		if (saved == 0) break;
+		cursor++;
+	}
+	argv[argc] = NULL;
+	return argc;
+}
+
+static int WriteAgentResult(int status, const char *detail, const char *cdhash)
+{
+	char temporary[PATH_MAX];
+	char finalPath[PATH_MAX];
+	snprintf(temporary, sizeof(temporary), "%s/terminus-agent.result.tmp", gDocs);
+	snprintf(finalPath, sizeof(finalPath), "%s/terminus-agent.result", gDocs);
+	FILE *file = fopen(temporary, "w");
+	if (!file) {
+		TLog("agent: open result failed errno=%d", errno);
+		return -1;
+	}
+	fprintf(file, "STATUS=%d\n", status);
+	fprintf(file, "DETAIL=%s\n", detail ? detail : "");
+	if (cdhash && cdhash[0]) fprintf(file, "CDHASH=%s\n", cdhash);
+	fflush(file);
+	fchmod(fileno(file), 0644);
+	fclose(file);
+	chown(temporary, 501, 501);
+	rename(temporary, finalPath);
+	chown(finalPath, 501, 501);
+	return 0;
+}
+
+// Clean environment for every process the agent starts. The launchd
+// environment is never passed on. Once fakelib is mounted, systemhook is
+// inserted so that the children spawned by these processes (for example the
+// shells and dpkg scripts of prep_bootstrap.sh) are trusted automatically.
+static char **AgentBuildEnvironment(bool withSystemHook, char **storage)
+{
+	static char pathEnv[] = "PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
+	static char homeEnv[] = "HOME=/var/root";
+	static char termEnv[] = "TERM=xterm-256color";
+	static char userEnv[] = "USER=root";
+	static char lognameEnv[] = "LOGNAME=root";
+	static char noPasswordEnv[] = "NO_PASSWORD_PROMPT=1";
+	static char hookEnv[] = "DYLD_INSERT_LIBRARIES=/usr/lib/systemhook.dylib";
+	size_t count = 0;
+	storage[count++] = pathEnv;
+	storage[count++] = homeEnv;
+	storage[count++] = termEnv;
+	storage[count++] = userEnv;
+	storage[count++] = lognameEnv;
+	storage[count++] = noPasswordEnv;
+	if (withSystemHook && access("/usr/lib/systemhook.dylib", R_OK) == 0) {
+		storage[count++] = hookEnv;
+	}
+	storage[count] = NULL;
+	return storage;
+}
+
+static int SpawnCommand(const char *path, char *const argv[], bool withSystemHook)
+{
+	char *envStorage[8];
+	char **envp = AgentBuildEnvironment(withSystemHook, envStorage);
+	pid_t pid = 0;
+	int rc = posix_spawn(&pid, path, NULL, NULL, argv, envp);
+	if (rc != 0) {
+		TLog("agent: posix_spawn %s failed rc=%d", path, rc);
+		return 1000 + rc;
+	}
+	int status = cmd_wait_for_exit(pid);
+	int code;
+	if (WIFEXITED(status)) code = WEXITSTATUS(status);
+	else if (WIFSIGNALED(status)) code = 2000 + WTERMSIG(status);
+	else code = 3000;
+	TLog("agent: ran %s pid=%d rc=%d", path, pid, code);
+	return code;
+}
+
+static void AgentInject(void)
+{
+	char source[PATH_MAX];
+	char targetDir[PATH_MAX];
+	char target[PATH_MAX];
+	snprintf(source, sizeof(source), "%s/terminus-sysinfo.txt", gDocs);
+	snprintf(targetDir, sizeof(targetDir), "%s/basebin/terminus", gRootPath);
+	MakeDirectories(targetDir, 0755);
+	snprintf(target, sizeof(target), "%s/sysinfo", targetDir);
+
+	FILE *in = fopen(source, "rb");
+	if (!in) {
+		char detail[256];
+		snprintf(detail, sizeof(detail), "cannot open %s errno=%d", source, errno);
+		WriteAgentResult(11, detail, NULL);
+		return;
+	}
+	fseek(in, 0, SEEK_END);
+	long size = ftell(in);
+	fseek(in, 0, SEEK_SET);
+	if (size <= 0 || size > 4 * 1024 * 1024) {
+		fclose(in);
+		WriteAgentResult(12, "sysinfo file empty or too large", NULL);
+		return;
+	}
+	char *data = malloc((size_t)size);
+	if (!data) {
+		fclose(in);
+		WriteAgentResult(13, "out of memory", NULL);
+		return;
+	}
+	size_t got = fread(data, 1, (size_t)size, in);
+	fclose(in);
+	int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	bool writeOK = fd >= 0 && got == (size_t)size;
+	size_t written = 0;
+	while (writeOK && written < got) {
+		ssize_t amount = write(fd, data + written, got - written);
+		if (amount < 0 && errno == EINTR) continue;
+		if (amount <= 0) {
+			writeOK = false;
+			break;
+		}
+		written += (size_t)amount;
+	}
+	if (fd >= 0) {
+		fchmod(fd, 0644);
+		close(fd);
+	}
+	free(data);
+	if (!writeOK) {
+		char detail[256];
+		snprintf(detail, sizeof(detail), "cannot write %s errno=%d", target, errno);
+		WriteAgentResult(14, detail, NULL);
+		return;
+	}
+	TLog("agent: copied sysinfo (%zu bytes) to %s", got, target);
+
+	char opainjectPath[PATH_MAX];
+	char dylibPath[PATH_MAX];
+	snprintf(opainjectPath, sizeof(opainjectPath), "%s/basebin/opainject", gRootPath);
+	snprintf(dylibPath, sizeof(dylibPath), "%s/basebin/launchdhook.dylib", gRootPath);
+	char *spawnArgv[] = { opainjectPath, "1", dylibPath, NULL };
+	int rc = SpawnCommand(opainjectPath, spawnArgv, false);
+	char detail[300];
+	snprintf(detail, sizeof(detail), "sysinfo=%zu opainject=%d", got, rc);
+	WriteAgentResult(rc == 0 ? 0 : 1, detail, NULL);
+}
+
+static void AgentFakeLib(void)
+{
+	int genStatus = basebin_generate(false);
+	if (genStatus != 0) {
+		char detail[128];
+		snprintf(detail, sizeof(detail), "basebin_generate=%d", genStatus);
+		WriteAgentResult(20, detail, NULL);
+		return;
+	}
+
+	char dyldPath[PATH_MAX];
+	snprintf(dyldPath, sizeof(dyldPath), "%s/basebin/.fakelib/dyld", gRootPath);
+	cdhash_t *cdhashes = NULL;
+	uint32_t cdhashCount = 0;
+	file_collect_untrusted_cdhashes_by_path(dyldPath, &cdhashes, &cdhashCount);
+	if (!cdhashes || cdhashCount != 1) {
+		char detail[128];
+		snprintf(detail, sizeof(detail), "dyld cdhash count=%u", cdhashCount);
+		if (cdhashes) free(cdhashes);
+		WriteAgentResult(21, detail, NULL);
+		return;
+	}
+
+	char hex[sizeof(cdhash_t) * 2 + 1];
+	for (size_t i = 0; i < sizeof(cdhash_t); i++) {
+		snprintf(hex + i * 2, 3, "%02x", cdhashes[0][i]);
+	}
+	hex[sizeof(cdhash_t) * 2] = 0;
+	free(cdhashes);
+	WriteAgentResult(0, "fakelib generated", hex);
+}
+
+static void AgentPrep(void)
+{
+	char scriptPath[PATH_MAX];
+	snprintf(scriptPath, sizeof(scriptPath), "%s/prep_bootstrap.sh", gRootPath);
+	if (access(scriptPath, F_OK) != 0) {
+		WriteAgentResult(0, "skipped: no prep_bootstrap.sh", NULL);
+		return;
+	}
+	static char shellPath[] = "/var/jb/bin/sh";
+	int trust = jbclient_trust_file_by_path(shellPath);
+	char *spawnArgv[] = { shellPath, "/var/jb/prep_bootstrap.sh", NULL };
+	int rc = SpawnCommand(shellPath, spawnArgv, true);
+	char detail[192];
+	snprintf(detail, sizeof(detail), "ran trust=%d rc=%d", trust, rc);
+	WriteAgentResult(rc, detail, NULL);
+}
+
+static void AgentJbctl(int argc, char *argv[])
+{
+	char jbctlPath[PATH_MAX];
+	snprintf(jbctlPath, sizeof(jbctlPath), "%s/basebin/jbctl", gRootPath);
+	char *spawnArgv[64];
+	int count = 0;
+	spawnArgv[count++] = jbctlPath;
+	for (int i = 1; i < argc && count < 63; i++) spawnArgv[count++] = argv[i];
+	spawnArgv[count] = NULL;
+	int rc = SpawnCommand(jbctlPath, spawnArgv, true);
+	char detail[128];
+	snprintf(detail, sizeof(detail), "jbctl rc=%d", rc);
+	WriteAgentResult(rc, detail, NULL);
+}
+
+static void AgentExec(int argc, char *argv[])
+{
+	if (argc < 2) {
+		WriteAgentResult(64, "usage: exec <path> [args...]", NULL);
+		return;
+	}
+	int trust = jbclient_trust_file_by_path(argv[1]);
+	char *spawnArgv[64];
+	int count = 0;
+	spawnArgv[count++] = argv[1];
+	for (int i = 2; i < argc && count < 63; i++) spawnArgv[count++] = argv[i];
+	spawnArgv[count] = NULL;
+	int rc = SpawnCommand(argv[1], spawnArgv, true);
+	char detail[192];
+	snprintf(detail, sizeof(detail), "trust=%d rc=%d", trust, rc);
+	WriteAgentResult(rc, detail, NULL);
+}
+
+static void HandleAgentCommand(char *line)
+{
+	char *argv[64];
+	int argc = ParseCommandLine(line, argv, 64);
+	if (argc <= 0) {
+		WriteAgentResult(64, "empty command", NULL);
+		return;
+	}
+	const char *command = argv[0];
+	TLog("agent: command %s argc=%d", command, argc);
+	if (!strcmp(command, "inject")) {
+		AgentInject();
+	}
+	else if (!strcmp(command, "fakelib")) {
+		AgentFakeLib();
+	}
+	else if (!strcmp(command, "prep")) {
+		AgentPrep();
+	}
+	else if (!strcmp(command, "jbctl")) {
+		AgentJbctl(argc, argv);
+	}
+	else if (!strcmp(command, "exec")) {
+		AgentExec(argc, argv);
+	}
+	else {
+		WriteAgentResult(64, "unknown command", NULL);
+	}
+}
+
+static void RunAgent(void)
+{
+	if (gSystemInfo.jailbreakInfo.rootPath) free(gSystemInfo.jailbreakInfo.rootPath);
+	gSystemInfo.jailbreakInfo.rootPath = strdup(gRootPath);
+
+	char cmdPath[PATH_MAX];
+	char resultPath[PATH_MAX];
+	snprintf(cmdPath, sizeof(cmdPath), "%s/terminus-agent.cmd", gDocs);
+	snprintf(resultPath, sizeof(resultPath), "%s/terminus-agent.result", gDocs);
+	unlink(cmdPath);
+	unlink(resultPath);
+	TLog("agent: ready root=%s", gRootPath);
+
+	for (;;) {
+		if (access(cmdPath, F_OK) != 0) {
+			usleep(50 * 1000);
+			continue;
+		}
+		FILE *file = fopen(cmdPath, "r");
+		if (!file) {
+			usleep(50 * 1000);
+			continue;
+		}
+		char line[8192] = {0};
+		fgets(line, sizeof(line), file);
+		fclose(file);
+		unlink(cmdPath);
+		size_t length = strlen(line);
+		while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) line[--length] = 0;
+		if (!strcmp(line, "exit")) {
+			WriteAgentResult(0, "agent exit", NULL);
+			TLog("agent: exit");
+			break;
+		}
+		HandleAgentCommand(line);
+	}
 }
 
 int main(int argc, char **argv)
@@ -749,6 +1091,10 @@ int main(int argc, char **argv)
 	}
 
 	int status = SetupTerminus(&config);
+
+	if (status == 0) {
+		RunAgent();
+	}
 
 	if (gLog) {
 		fclose(gLog);

@@ -268,9 +268,17 @@
             else {
                 // No errors
                 [[DOUIManager sharedInstance] completeJailbreak];
-                [self fadeToBlack: ^{
-                    [jailbreaker finalize];
-                }];
+                if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+                    // The launchd hook only lives in the running launchd. A
+                    // userspace reboot would end the jailbreak and the hook
+                    // would have to be injected again, so stay here.
+                    [[DOUIManager sharedInstance] sendLog:@"Terminus: jailbreak complete, userspace reboot skipped in direct mode" debug:NO];
+                }
+                else {
+                    [self fadeToBlack: ^{
+                        [jailbreaker finalize];
+                    }];
+                }
             }
         });
         [self.jailbreakBtn unlockMutex];

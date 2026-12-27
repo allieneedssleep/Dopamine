@@ -90,6 +90,64 @@ static void TerminusProgress(NSString *line)
     if (line.length) terminus_progress_mark(line.UTF8String);
 }
 
+// Runs one command in the root helper (terminushelper) through the command and
+// result files in Documents. Returns the helper STATUS, or -1 on timeout.
+int DOTerminusAgentCommand(NSArray<NSString *> *arguments, NSDictionary **resultOut)
+{
+    if (arguments.count == 0) return -1;
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *cmdPath = [docs stringByAppendingPathComponent:@"terminus-agent.cmd"];
+    NSString *tmpPath = [cmdPath stringByAppendingPathExtension:@"tmp"];
+    NSString *resultPath = [docs stringByAppendingPathComponent:@"terminus-agent.result"];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+
+    NSMutableString *line = [NSMutableString string];
+    for (NSString *argument in arguments) {
+        if (line.length) [line appendString:@" "];
+        NSString *escaped = [argument stringByReplacingOccurrencesOfString:@"\"" withString:@""];
+        if (escaped.length == 0 || [escaped rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location != NSNotFound) {
+            [line appendFormat:@"\"%@\"", escaped];
+        } else {
+            [line appendString:escaped];
+        }
+    }
+    [line appendString:@"\n"];
+
+    [fileManager removeItemAtPath:resultPath error:nil];
+    if (![[line dataUsingEncoding:NSUTF8StringEncoding] writeToFile:tmpPath atomically:YES] ||
+        rename(tmpPath.fileSystemRepresentation, cmdPath.fileSystemRepresentation) != 0) {
+        TerminusProgress([NSString stringWithFormat:@"APP agent write cmd failed errno=%d", errno]);
+        return -1;
+    }
+
+    NSDictionary *result = nil;
+    for (int attempt = 0; attempt < 3600; attempt++) {
+        if ([fileManager fileExistsAtPath:resultPath]) {
+            NSString *text = [NSString stringWithContentsOfFile:resultPath encoding:NSUTF8StringEncoding error:nil];
+            if (text.length) {
+                NSMutableDictionary *parsed = [NSMutableDictionary dictionary];
+                for (NSString *resultLine in [text componentsSeparatedByString:@"\n"]) {
+                    NSRange equals = [resultLine rangeOfString:@"="];
+                    if (equals.location == NSNotFound || equals.location == 0) continue;
+                    parsed[[resultLine substringToIndex:equals.location]] = [resultLine substringFromIndex:equals.location + 1];
+                }
+                result = parsed;
+                break;
+            }
+        }
+        usleep(50 * 1000);
+    }
+    if (resultOut) *resultOut = result;
+    if (!result) {
+        TerminusProgress([NSString stringWithFormat:@"APP agent timeout cmd=%@", arguments.firstObject ?: @"?"]);
+        return -1;
+    }
+    int status = [result[@"STATUS"] intValue];
+    TerminusProgress([NSString stringWithFormat:@"APP agent %@ status=%d detail=%@",
+        arguments.firstObject ?: @"?", status, result[@"DETAIL"] ?: @""]);
+    return status;
+}
+
 static BOOL TerminusCheckedRead(uint64_t address, void *output, size_t size)
 {
     if (!address || !output || size == 0) return NO;
@@ -1765,11 +1823,53 @@ void *boomerang_server(struct boomerang_info *info)
     return nil;
 }
 
+// Terminus direct mode: there is no boomerang port to hand the primitives over.
+// The app writes the serialized system info into Documents, the root helper
+// copies it into the jailbreak root and runs opainject on launchd, and
+// launchdhook loads the system info from that file before it initializes
+// Terminus inside launchd.
+- (NSError *)injectLaunchdHookTerminusDirect
+{
+    TerminusProgress(@"APP launchd hook bridge begin");
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *sysinfoPath = [docs stringByAppendingPathComponent:@"terminus-sysinfo.txt"];
+    if (jbinfo_serialize_to_file(sysinfoPath.fileSystemRepresentation) != 0) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Terminus: could not serialize the system info for launchdhook"}];
+    }
+    NSUInteger sysinfoSize = [NSData dataWithContentsOfFile:sysinfoPath].length;
+    TerminusProgress([NSString stringWithFormat:@"APP sysinfo serialized bytes=%lu", (unsigned long)sysinfoSize]);
+    if (sysinfoSize == 0) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Terminus: the serialized system info file is empty"}];
+    }
+
+    // Hand the single kernel bulk session to launchd before its hook loads;
+    // launchd opens its own session during Terminus initialization.
+    [self releaseAppBulkSessionAndResumeLaunchd];
+
+    NSDictionary *injectResult = nil;
+    int injectStatus = DOTerminusAgentCommand(@[@"inject"], &injectResult);
+    if (injectStatus != 0 || [injectResult[@"STATUS"] intValue] != 0) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Terminus: opainject into launchd failed (status=%d, %@)", injectStatus, injectResult[@"DETAIL"] ?: @"no detail"]}];
+    }
+
+    // launchdhook initializes Terminus and installs its hooks before the
+    // jbserver answers, so poll until it is ready.
+    BOOL serverReady = NO;
+    for (int attempt = 0; attempt < 1200 && !serverReady; attempt++) {
+        serverReady = jbclient_dopamine_is_jailbroken(NULL);
+        if (!serverReady) usleep(50 * 1000);
+    }
+    TerminusProgress([NSString stringWithFormat:@"APP launchd hook ready=%d", serverReady]);
+    if (!serverReady) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Terminus: launchd was injected but its jailbreak server did not become ready"}];
+    }
+    return nil;
+}
+
 - (NSError *)injectLaunchdHook
 {
     if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
-        TerminusProgress(@"APP launchd hook bridge not enabled in this build");
-        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Terminus: the root helper and bootstrap are ready, but the direct-mode launchd hook bridge is not enabled in this build yet."}];
+        return [self injectLaunchdHookTerminusDirect];
     }
     NSError *templateError = [self installTerminusTemplatesForLaunchd];
     if (templateError) return templateError;
@@ -1843,8 +1943,68 @@ void *boomerang_server(struct boomerang_info *info)
     return nil;
 }
 
+// Terminus direct mode: basebin_generate and the cdhash collection need root
+// and kernel reads, so the root helper does both and returns the cdhash of the
+// merged dyld. The app then uploads the dyld trustcache and mounts fakelib.
+- (NSError *)createFakeLibTerminusDirect
+{
+    TerminusProgress(@"APP fakelib begin");
+    NSDictionary *result = nil;
+    int status = DOTerminusAgentCommand(@[@"fakelib"], &result);
+    if (status != 0 || [result[@"STATUS"] intValue] != 0) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Terminus: generating fakelib failed (status=%d, %@)", status, result[@"DETAIL"] ?: @"no detail"]}];
+    }
+    NSString *cdhashHex = result[@"CDHASH"];
+    if (cdhashHex.length != CS_CDHASH_LEN * 2) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Terminus: helper returned an invalid dyld cdhash (%@)", cdhashHex ?: @"none"]}];
+    }
+    cdhash_t cdhashes[1];
+    memset(cdhashes[0], 0, CS_CDHASH_LEN);
+    for (size_t i = 0; i < CS_CDHASH_LEN; i++) {
+        NSString *byteString = [cdhashHex substringWithRange:NSMakeRange(i * 2, 2)];
+        unsigned int byte = 0;
+        [[NSScanner scannerWithString:byteString] scanHexInt:&byte];
+        cdhashes[0][i] = (uint8_t)byte;
+    }
+    TerminusProgress([NSString stringWithFormat:@"APP fakelib dyld cdhash=%@", cdhashHex]);
+
+    trustcache_file_v1 *dyldTCFile = NULL;
+    int r = trustcache_file_build_from_cdhashes(cdhashes, 1, &dyldTCFile);
+    if (r != 0) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : @"Failed to build dyld trustcache"}];
+    }
+    int sessionStatus = [self acquireAppBulkSession];
+    if (sessionStatus != 0) {
+        free(dyldTCFile);
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Terminus fast session unavailable for dyld trustcache (%d)", sessionStatus]}];
+    }
+    int uploadResult = 1;
+    @try {
+        uploadResult = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
+    } @finally {
+        [self releaseAppBulkSessionAndResumeLaunchd];
+    }
+    free(dyldTCFile);
+    if (uploadResult != 0) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to upload dyld trustcache: %d", uploadResult]}];
+    }
+
+    r = [[DOEnvironmentManager sharedManager] setFakelibMounted:YES];
+    if (r != 0) {
+        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Mounting fakelib failed with error: %d", r]}];
+    }
+
+    // Now that fakelib is up, we want to make systemhook inject into any binary we spawn
+    setenv("DYLD_INSERT_LIBRARIES", "/usr/lib/systemhook.dylib", 1);
+    TerminusProgress(@"APP fakelib ready");
+    return nil;
+}
+
 - (NSError *)createFakeLib
 {
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        return [self createFakeLibTerminusDirect];
+    }
     int r = basebin_generate(false);
     if (r != 0) {
         return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Creating fakelib failed with error: %d", r]}];
@@ -2131,7 +2291,20 @@ void *boomerang_server(struct boomerang_info *info)
     }
     
     // After the launchd hook is initialized, we need to make the app believe the device is jailbroken
-    [[DOEnvironmentManager sharedManager] setJailbroken:YES withVersion:[NSString stringWithContentsOfFile:JBROOT_PATH(@"/basebin/.version") encoding:NSUTF8StringEncoding error:nil]];
+    NSString *jailbrokenVersion = nil;
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        // The app is sandboxed and cannot read the version file itself; ask
+        // the launchd jailbreak server for it.
+        char *versionC = NULL;
+        if (jbclient_dopamine_is_jailbroken(&versionC) && versionC) {
+            jailbrokenVersion = [[NSString stringWithUTF8String:versionC] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        if (versionC) free(versionC);
+    }
+    else {
+        jailbrokenVersion = [NSString stringWithContentsOfFile:JBROOT_PATH(@"/basebin/.version") encoding:NSUTF8StringEncoding error:nil];
+    }
+    [[DOEnvironmentManager sharedManager] setJailbroken:YES withVersion:jailbrokenVersion];
     
     // Now that we can, protect important system files by bind mounting on top of them
     // This will be always be done during the userspace reboot
@@ -2151,7 +2324,12 @@ void *boomerang_server(struct boomerang_info *info)
     }
     
     // Unsandbox iconservicesagent so that app icons can work
-    exec_cmd_trusted(JBROOT_PATH("/usr/bin/killall"), "-9", "iconservicesagent", NULL);
+    if ([[DOEnvironmentManager sharedManager] isTerminusDirectMode]) {
+        DOTerminusAgentCommand(@[@"exec", @"/var/jb/usr/bin/killall", @"-9", @"iconservicesagent"], NULL);
+    }
+    else {
+        exec_cmd_trusted(JBROOT_PATH("/usr/bin/killall"), "-9", "iconservicesagent", NULL);
+    }
     
     *errOut = [self finalizeBootstrapIfNeeded];
     if (*errOut) {

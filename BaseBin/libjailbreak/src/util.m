@@ -6,29 +6,33 @@
 bool is_dopamine_app(const char *pathC)
 {
 	if (!jbinfo(appIdentifier)) return false;
-
-	// Make sure the prefix is sane
-	const char wantedPrefixC[] = "/private/var/containers/Bundle/Application/";
-	if (strncmp(pathC, wantedPrefixC, (sizeof(wantedPrefixC) - 1)) != 0) return false;
+	if (!pathC || !pathC[0]) return false;
 
 	// Make sure there are no path traversals
 	if (strstr(pathC, "/../")) return false;
 
-	// Stricly enforce the number of slashes (8)
-	// /private/var/containers/Bundle/Application/*/*.app/*
+	// Standard install path: /private/var/containers/Bundle/Application/*/*.app/*
+	// Stricly enforce the number of slashes (8) there. Other container
+	// layouts (for example an app hosted by LiveContainer) are accepted as
+	// long as the parent directory is the matching .app bundle.
 	// ^       ^   ^          ^      ^           ^ ^     ^
-	uint64_t slashNum = 0;
-	uint64_t idx = 0;
-	while (pathC[idx] != 0) {
-		if (pathC[idx++] == '/') {
-			slashNum++;
+	const char wantedPrefixC[] = "/private/var/containers/Bundle/Application/";
+	if (strncmp(pathC, wantedPrefixC, (sizeof(wantedPrefixC) - 1)) == 0) {
+		uint64_t slashNum = 0;
+		uint64_t idx = 0;
+		while (pathC[idx] != 0) {
+			if (pathC[idx++] == '/') {
+				slashNum++;
+			}
 		}
+		if (slashNum != 8) return false;
 	}
-	if (slashNum != 8) return false;
 
 	@autoreleasepool {
 		NSString *path = [NSString stringWithUTF8String:pathC];
-		NSString *infoPlistPath = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Info.plist"];
+		NSString *bundlePath = [path stringByDeletingLastPathComponent];
+		if (![bundlePath.pathExtension isEqualToString:@"app"]) return false;
+		NSString *infoPlistPath = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
 		if (![[NSFileManager defaultManager] fileExistsAtPath:infoPlistPath]) return false;
 
 		NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfFile:infoPlistPath];

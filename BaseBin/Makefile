@@ -78,7 +78,7 @@ dopamine: .build .include libjailbreak XPF ChOma
 	$(MAKE) -C dopamine
 	@cp dopamine/dopamine .build
 
-terminushelper: .build
+terminushelper: .build .include libjailbreak
 	$(MAKE) -C terminushelper
 	@cp terminushelper/terminushelper .build
 

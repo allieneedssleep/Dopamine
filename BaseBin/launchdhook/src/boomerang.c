@@ -8,6 +8,9 @@
 #include <libjailbreak/kcall_Fugu14.h>
 #include <libjailbreak/kcall_arm64.h>
 #include <libjailbreak/stock_fixes.h>
+#include <libjailbreak/info.h>
+#include <libjailbreak/jbroot.h>
+#include <libjailbreak/terminus_bridge.h>
 #include <unistd.h>
 
 int posix_spawnattr_set_registered_ports_np(posix_spawnattr_t *__restrict attr, mach_port_t portarray[], uint32_t count);
@@ -60,6 +63,21 @@ void boomerang_stashPrimitives()
 
 int boomerang_recoverPrimitives(bool firstRetrieval, bool shouldEndBoomerang)
 {
+	// Terminus direct mode: the app cannot hand over primitives over a Mach
+	// port, so it writes the serialized system info into the jailbreak root
+	// and the root helper copies it there before injecting this dylib.
+	const char *directInfoPath = JBROOT_PATH("/basebin/terminus/sysinfo");
+	if (directInfoPath && access(directInfoPath, R_OK) == 0) {
+		if (jbinfo_serialize_from_file(directInfoPath) > 0) {
+			gSystemInfo.jailbreakInfo.usesTerminus = 1;
+			gSystemInfo.jailbreakInfo.usesTerminusDirect = 1;
+			terminus_progress_mark("LAUNCHD direct sysinfo loaded");
+			bool physrwPTE = firstRetrieval && !is_kcall_available();
+			jbclient_initialize_primitives_internal(physrwPTE);
+			return 0;
+		}
+	}
+
 	// Mach port to boomerang should be stored in our registeredPorts[2]
 	// Use it to recover primitives, afterwards replace it with MACH_PORT_NULL to make launchd happy
 	mach_port_t *registeredPorts;
