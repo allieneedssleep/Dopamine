@@ -391,6 +391,15 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 
 	// If so, we want to either replace it or remove it
 	if (existingTcKaddr != 0) {
+		if (ksymbol(SPTMArgs)) {
+			// On SPTM/TXM devices the existing node lives in a TXM frame. XNU
+			// can read it but cannot write it, so replacing, unlinking or freeing
+			// it would fault the kernel. Refuse instead of writing to TXM memory.
+			_trustcache_progress("APP tc duplicate refused: TXM owns existing trustcache node=0x%llx",
+				(unsigned long long)existingTcKaddr);
+			return -1;
+		}
+
 		if (_is_jb_trustcache(existingTcKaddr)) {
 			// There is something terribly wrong, abort
 			return -1;
