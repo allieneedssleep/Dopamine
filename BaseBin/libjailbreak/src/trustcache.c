@@ -35,7 +35,9 @@ static bool _trustcache_read64(uint64_t addr, uint64_t *out)
 
 static bool _trustcache_file_kaddr_valid(uint64_t file)
 {
-	if ((file & 3) != 0 || !_trustcache_kptr_range(file)) return false;
+	// TXM stores the data pointer with low bits (and sometimes an MTE tag
+	// nibble), so do not require alignment here; kreadbuf aligns the read.
+	if (!_trustcache_kptr_range(file)) return false;
 	uint32_t version = 0;
 	if (kreadbuf(file, &version, sizeof(version)) != 0) return false;
 	return version <= 3;

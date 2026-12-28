@@ -1756,28 +1756,43 @@ void *boomerang_server(struct boomerang_info *info)
     TerminusProgress([NSString stringWithFormat:
         @"APP rootenv tc lists ok=%d root=0x%llx l0=0x%llx l1=0x%llx obj=0x%llx l2=0x%llx l3=0x%llx",
         tcListProbeOK, tcRootSymbol, tcL0Head, tcL1Head, tcListObject, tcL2Head, tcL3Head]);
+    // TXM's list walker reads the version word at the data pointer exactly as
+    // stored (the low bits are part of the address, and kernel reads accept the
+    // MTE tag nibble), and bug-checks when size is zero with a non-zero pointer.
+    // So read both the raw pointer and its 8-aligned form and accept the node
+    // when either one yields a valid trustcache version.
     BOOL tcLayoutMatches = NO;
+    int tcNodeCount = 0;
+    uint64_t tcTail = 0, tcTailNext = 0;
     uint64_t tcCursor = tcL2Head;
-    for (int tcIndex = 0; tcIndex < 4 && tcCursor != 0; tcIndex++) {
+    for (int tcStep = 0; tcStep < 64 && tcCursor != 0; tcStep++) {
         if ((tcCursor & 7) != 0 || ((tcCursor | 0x0f00000000000000ULL) & 0xffff800000000000ULL) != 0xffff800000000000ULL) break;
         uint64_t words[4] = {0};
         if (!TerminusCheckedRead(tcCursor, words, sizeof(words))) break;
-        uint64_t type = words[1] & 0xff;
-        uint64_t flags = (words[1] >> 8) & 0xff;
-        uint64_t size = words[2];
-        uint64_t ptr = words[3];
-        uint32_t version = 0xffffffff;
-        BOOL ptrReadable = ptr != 0 && (ptr & 3) == 0 &&
-            ((ptr | 0x0f00000000000000ULL) & 0xffff800000000000ULL) == 0xffff800000000000ULL &&
-            TerminusCheckedRead(ptr, &version, sizeof(version));
-        TerminusProgress([NSString stringWithFormat:
-            @"APP rootenv tc node%d addr=0x%llx next=0x%llx hdr=0x%llx type=0x%llx flags=0x%llx size=0x%llx ptr=0x%llx ptrread=%d version=%u",
-            tcIndex, tcCursor, words[0], words[1], type, flags, size, ptr, ptrReadable, version]);
-        if (type >= 1 && type <= 0x1b && size != 0 && ptrReadable && version <= 3) {
-            tcLayoutMatches = YES;
+        tcNodeCount++;
+        tcTail = tcCursor;
+        tcTailNext = words[0];
+        if (tcStep < 4) {
+            uint64_t type = words[1] & 0xff;
+            uint64_t flags = (words[1] >> 8) & 0xff;
+            uint64_t size = words[2];
+            uint64_t ptr = words[3];
+            uint32_t verRaw = 0xffffffff, verAligned = 0xffffffff;
+            BOOL ptrInRange = ptr != 0 &&
+                ((ptr | 0x0f00000000000000ULL) & 0xffff800000000000ULL) == 0xffff800000000000ULL;
+            BOOL rawReadable = ptrInRange && TerminusCheckedRead(ptr, &verRaw, sizeof(verRaw));
+            BOOL alignedReadable = ptrInRange && TerminusCheckedRead(ptr & ~7ULL, &verAligned, sizeof(verAligned));
+            TerminusProgress([NSString stringWithFormat:
+                @"APP rootenv tc node%d addr=0x%llx next=0x%llx hdr=0x%llx type=0x%llx flags=0x%llx size=0x%llx ptr=0x%llx raw=%d ver=0x%x align=%d vera=0x%x",
+                tcStep, tcCursor, words[0], words[1], type, flags, size, ptr, rawReadable, verRaw, alignedReadable, verAligned]);
+            if (type >= 4 && type <= 0x1b && size != 0 &&
+                ((rawReadable && verRaw <= 3) || (alignedReadable && verAligned <= 3))) {
+                tcLayoutMatches = YES;
+            }
         }
         tcCursor = words[0];
     }
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv tc tail count=%d tail=0x%llx tailnext=0x%llx", tcNodeCount, tcTail, tcTailNext]);
     TerminusProgress([NSString stringWithFormat:@"APP rootenv tc layout matches=%d", tcLayoutMatches]);
     if (!tcLayoutMatches) {
         return [self terminusEnvironmentError:@"Terminus: the TXM trustcache list does not match the expected iOS 27 node layout"];
