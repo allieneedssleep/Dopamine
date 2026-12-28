@@ -153,6 +153,15 @@ int trustcache_list_remove(uint64_t tcKaddr)
 {
 	if (!tcKaddr) return -1;
 
+	if (ksymbol(SPTMArgs)) {
+		// On SPTM/TXM devices the trustcache list heads and nodes are TXM
+		// frames. XNU can read them but cannot write them, so unlinking a
+		// node would fault the kernel. Refuse instead of writing to TXM memory.
+		_trustcache_progress("APP tc remove refused: TXM owns trustcache list node=0x%llx",
+			(unsigned long long)tcKaddr);
+		return -1;
+	}
+
 	uint64_t nextTc = kread64(tcKaddr + koffsetof(trustcache, nextptr));
 
 	uint64_t curTc = _trustcache_list_get_start();
