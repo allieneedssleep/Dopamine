@@ -1782,9 +1782,13 @@ void *boomerang_server(struct boomerang_info *info)
                 ((ptr | 0x0f00000000000000ULL) & 0xffff800000000000ULL) == 0xffff800000000000ULL;
             BOOL rawReadable = ptrInRange && TerminusCheckedRead(ptr, &verRaw, sizeof(verRaw));
             BOOL alignedReadable = ptrInRange && TerminusCheckedRead(ptr & ~7ULL, &verAligned, sizeof(verAligned));
+            uint64_t extra[4] = {0};
+            BOOL extraReadable = TerminusCheckedRead(tcCursor + 0x20, extra, sizeof(extra));
+            uint32_t tcCount = 0xffffffff;
+            BOOL countReadable = ptrInRange && TerminusCheckedRead(ptr + 0x14, &tcCount, sizeof(tcCount));
             TerminusProgress([NSString stringWithFormat:
-                @"APP rootenv tc node%d addr=0x%llx next=0x%llx hdr=0x%llx type=0x%llx flags=0x%llx size=0x%llx ptr=0x%llx raw=%d ver=0x%x align=%d vera=0x%x",
-                tcStep, tcCursor, words[0], words[1], type, flags, size, ptr, rawReadable, verRaw, alignedReadable, verAligned]);
+                @"APP rootenv tc node%d addr=0x%llx next=0x%llx hdr=0x%llx type=0x%llx flags=0x%llx size=0x%llx ptr=0x%llx raw=%d ver=0x%x align=%d vera=0x%x extra=%d ex0=0x%llx ex1=0x%llx ex2=0x%llx ex3=0x%llx cnt=%d count=0x%x",
+                tcStep, tcCursor, words[0], words[1], type, flags, size, ptr, rawReadable, verRaw, alignedReadable, verAligned, extraReadable, extra[0], extra[1], extra[2], extra[3], countReadable, tcCount]);
             if (type >= 4 && type <= 0x1b && size != 0 &&
                 ((rawReadable && verRaw <= 3) || (alignedReadable && verAligned <= 3))) {
                 tcLayoutMatches = YES;
@@ -1798,7 +1802,10 @@ void *boomerang_server(struct boomerang_info *info)
         return [self terminusEnvironmentError:@"Terminus: the TXM trustcache list does not match the expected iOS 27 node layout"];
     }
     trustcache_file_v1 *basebinTcFile = NULL;
-    if (trustcache_file_build_from_path(tcPath.fileSystemRepresentation, &basebinTcFile) != 0) {
+    TerminusProgress(@"APP rootenv tc build begin");
+    int buildResult = trustcache_file_build_from_path(tcPath.fileSystemRepresentation, &basebinTcFile);
+    TerminusProgress([NSString stringWithFormat:@"APP rootenv tc build rc=%d", buildResult]);
+    if (buildResult != 0) {
         return [self terminusEnvironmentError:@"Terminus: building the BaseBin trustcache from the staged copy failed"];
     }
     int sessionStatus = [self acquireAppBulkSession];

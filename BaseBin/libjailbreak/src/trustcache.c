@@ -1,11 +1,24 @@
 #include "trustcache.h"
 
+#include <stdarg.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "kernel.h"
 #include "info.h"
 #include "primitives.h"
+#include "terminus_bridge.h"
+
+static void _trustcache_progress(const char *format, ...)
+{
+	if (!gSystemInfo.jailbreakInfo.usesTerminus && !gSystemInfo.jailbreakInfo.usesTerminusDirect) return;
+	char label[208];
+	va_list arguments;
+	va_start(arguments, format);
+	vsnprintf(label, sizeof(label), format, arguments);
+	va_end(arguments);
+	terminus_progress_mark(label);
+}
 
 // On iOS 27 the TXM trustcache list node is 0x20 bytes:
 //   +0x00 next, +0x08 type (u8) / flags (u8), +0x10 size, +0x18 data pointer
@@ -411,28 +424,68 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 		}
 	}
 
+	// TXM stores the size of the trustcache data (without the node header) in
+	// the node, like it does for the manifest trustcache modules.
+	uint64_t tcDataSize = tcSize - ksizeof(trustcache);
+	_trustcache_progress("APP tc upload plan data=0x%llx count=%u struct=0x%x",
+		(unsigned long long)tcDataSize, tc->length, ksizeof(trustcache));
+
 	uint64_t tcKaddr = 0;
-	if (kalloc(&tcKaddr, tcSize) != 0) return -1;
+	int kallocResult = kalloc(&tcKaddr, tcSize);
+	_trustcache_progress("APP tc upload kalloc r=%d addr=0x%llx",
+		kallocResult, (unsigned long long)tcKaddr);
+	if (kallocResult != 0) return -1;
 
 	// kalloc is not guaranteed to be zeroed, make sure trustcache head is zeroed
 	char nullBuf[ksizeof(trustcache)];
 	memset(nullBuf, 0, sizeof(nullBuf));
-	kwritebuf(tcKaddr, nullBuf, sizeof(nullBuf));
+	int zeroResult = kwritebuf(tcKaddr, nullBuf, sizeof(nullBuf));
 
 	uint64_t tcFileKaddr = tcKaddr + ksizeof(trustcache);
-	kwritebuf(tcFileKaddr, tc, tcSize - ksizeof(trustcache));
-
-	kwrite64(tcKaddr + koffsetof(trustcache, fileptr), tcFileKaddr);
+	int fileResult = kwritebuf(tcFileKaddr, tc, tcDataSize);
+	int ptrResult = kwrite64(tcKaddr + koffsetof(trustcache, fileptr), tcFileKaddr);
+	int sizeResult = 0;
 	if (koffsetof(trustcache, size)) {
-		kwrite64(tcKaddr + koffsetof(trustcache, size), tcSize);
+		sizeResult = kwrite64(tcKaddr + koffsetof(trustcache, size), tcDataSize);
 	}
+	int typeResult = 0;
 	if (koffsetof(trustcache, type)) {
-		kwrite64(tcKaddr + koffsetof(trustcache, type), 0x5);
+		typeResult = kwrite64(tcKaddr + koffsetof(trustcache, type), 0x5);
+	}
+	_trustcache_progress("APP tc upload writes zero=%d file=%d ptr=%d size=%d type=%d",
+		zeroResult, fileResult, ptrResult, sizeResult, typeResult);
+
+	// Read the node and the file header back before linking. A node that TXM
+	// cannot parse traps the kernel as soon as a trustcache lookup walks it,
+	// so never link a node that does not hold what we wrote.
+	uint64_t nodeBack[4] = {0};
+	uint32_t fileVersionBack = 0xffffffff;
+	uint32_t fileLengthBack = 0xffffffff;
+	int nodeRead = kreadbuf(tcKaddr, nodeBack, sizeof(nodeBack));
+	int versionRead = kreadbuf(tcFileKaddr, &fileVersionBack, sizeof(fileVersionBack));
+	int lengthRead = kreadbuf(tcFileKaddr + offsetof(trustcache_file_v1, length), &fileLengthBack, sizeof(fileLengthBack));
+	_trustcache_progress("APP tc upload readback node=%d ver=%d len=%d next=0x%llx hdr=0x%llx size=0x%llx ptr=0x%llx fver=0x%x flen=%u",
+		nodeRead, versionRead, lengthRead,
+		(unsigned long long)nodeBack[0], (unsigned long long)nodeBack[1],
+		(unsigned long long)nodeBack[2], (unsigned long long)nodeBack[3],
+		fileVersionBack, fileLengthBack);
+
+	bool nodeOK = nodeRead == 0 && versionRead == 0 && lengthRead == 0 &&
+		zeroResult == 0 && fileResult == 0 && ptrResult == 0 && sizeResult == 0 && typeResult == 0 &&
+		nodeBack[0] == 0 && (nodeBack[1] & 0xff) == 0x5 && ((nodeBack[1] >> 8) & 0xff) == 0 &&
+		nodeBack[2] == tcDataSize && nodeBack[3] == tcFileKaddr &&
+		fileVersionBack == tc->version && fileLengthBack == tc->length;
+	if (!nodeOK) {
+		_trustcache_progress("APP tc upload verify failed, not linking");
+		return -1;
 	}
 
 	// Surface a failed link (for example an unreachable list head) instead of
 	// reporting success for a trustcache the kernel never sees.
-	if (trustcache_list_insert(tcKaddr) != 0) return -1;
+	_trustcache_progress("APP tc upload link begin");
+	int linkResult = trustcache_list_insert(tcKaddr);
+	_trustcache_progress("APP tc upload link r=%d", linkResult);
+	if (linkResult != 0) return -1;
 	return 0;
 }
 
