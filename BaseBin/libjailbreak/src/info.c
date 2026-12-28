@@ -650,6 +650,14 @@ void jbinfo_initialize_hardcoded_offsets(void)
 																			gSystemInfo.kernelStruct.trustcache.size        = 0x10;
 																			gSystemInfo.kernelStruct.trustcache.fileptr     = 0x18;
 																			gSystemInfo.kernelStruct.trustcache.struct_size = 0x20;
+
+																			// Keep the iOS 27 IOSurface offsets if XPF left them empty
+																			if (gSystemInfo.kernelStruct.IOSurface.ranges == 0) {
+																				gSystemInfo.kernelStruct.IOSurface.ranges = 0x370;
+																			}
+																			if (gSystemInfo.kernelStruct.IOSurface.rangeCount == 0) {
+																				gSystemInfo.kernelStruct.IOSurface.rangeCount = 0x3b4;
+																			}
 																		}
 																	}
 																}

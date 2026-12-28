@@ -3,7 +3,9 @@
 #import "translation.h"
 #import "kernel.h"
 #import "util.h"
+#import "terminus_bridge.h"
 #import <Foundation/Foundation.h>
+#import <stdarg.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <mach-o/dyld.h>
@@ -256,24 +258,72 @@ static mach_port_t IOSurface_kalloc_getSurfacePort_16up(uint64_t size) {
     return port;
 }
 
+static BOOL IOSurface_kptr_candidate(uint64_t address)
+{
+	if (address == 0) return NO;
+	uint64_t normalized = address | 0x0f00000000000000ULL;
+	return (normalized & 0xffff800000000000ULL) == 0xffff800000000000ULL;
+}
+
+static void IOSurface_kalloc_mark(const char *format, ...)
+{
+	if (!gSystemInfo.jailbreakInfo.usesTerminus && !gSystemInfo.jailbreakInfo.usesTerminusDirect) return;
+	char label[208];
+	va_list arguments;
+	va_start(arguments, format);
+	vsnprintf(label, sizeof(label), format, arguments);
+	va_end(arguments);
+	terminus_progress_mark(label);
+}
+
 uint64_t IOSurface_kalloc_16up(uint64_t size, bool leak)
 {
-	if (size > 0x10000) return -1; // 0x10000 is max
+	if (size == 0 || size > 0x10000) return 0; // 0x10000 is max
 
-	while (true) {
+	uint64_t rangesOffset = koffsetof(IOSurface, ranges);
+	uint64_t rangeCountOffset = koffsetof(IOSurface, rangeCount);
+	if (rangesOffset == 0 || rangeCountOffset == 0) {
+		IOSurface_kalloc_mark("APP ios kalloc missing offsets ranges=0x%llx count=0x%llx",
+			rangesOffset, rangeCountOffset);
+		return 0;
+	}
+
+	for (int attempt = 0; attempt < 64; attempt++) {
 		mach_port_t surfaceMachPort = IOSurface_kalloc_getSurfacePort_16up(size);
 
 		uint64_t surfaceSendRight = IOSurface_port_getSendRight(surfaceMachPort);
+		if (!IOSurface_kptr_candidate(surfaceSendRight)) {
+			IOSurface_kalloc_mark("APP ios kalloc bad sendright=0x%llx", surfaceSendRight);
+			return 0;
+		}
 		uint64_t surface = IOSurfaceSendRight_get_surface(surfaceSendRight);
-		uint64_t va = IOSurface_get_ranges(surface);
-		uint64_t vaSize = IOSurface_get_rangeCount(surface) * 0x10;
+		if (!IOSurface_kptr_candidate(surface)) {
+			IOSurface_kalloc_mark("APP ios kalloc bad surface=0x%llx sr=0x%llx",
+				surface, surfaceSendRight);
+			return 0;
+		}
+		if (attempt < 2) {
+			IOSurface_kalloc_mark("APP ios kalloc probe sr=0x%llx sf=0x%llx off=0x%llx/0x%llx",
+				surfaceSendRight, surface, rangesOffset, rangeCountOffset);
+		}
 
-		if (vaSize < size) {
+		uint64_t va = IOSurface_get_ranges(surface);
+		uint64_t rangeCount = IOSurface_get_rangeCount(surface);
+		uint64_t vaSize = rangeCount * 0x10;
+		if (!IOSurface_kptr_candidate(va) || rangeCount == 0 || rangeCount > 0x1000 || vaSize < size) {
+			if (attempt < 4) {
+				IOSurface_kalloc_mark("APP ios kalloc retry attempt=%d va=0x%llx rc=0x%llx",
+					attempt, va, rangeCount);
+			}
 			mach_port_deallocate(mach_task_self(), surfaceMachPort);
 			continue;
 		}
 
 		if (leak) {
+			if (attempt < 2) {
+				IOSurface_kalloc_mark("APP ios kalloc leak sf=0x%llx va=0x%llx rc=0x%llx",
+					surface, va, rangeCount);
+			}
 			IOSurface_set_ranges(surface, 0);
 			IOSurface_set_rangeCount(surface, 0);
 		}
@@ -281,6 +331,7 @@ uint64_t IOSurface_kalloc_16up(uint64_t size, bool leak)
 		return va;
 	}
 
+	IOSurface_kalloc_mark("APP ios kalloc gave up size=0x%llx", size);
 	return 0;
 }
 
