@@ -90,9 +90,9 @@ void IOMemoryDescriptor_set_memRef(uint64_t memoryDescriptor, uint64_t memRef)
 	kwrite64(memoryDescriptor + 0x28, memRef);
 }
 
-uint64_t IOSurface_get_rangeCount(uint64_t surface)
+uint32_t IOSurface_get_rangeCount(uint64_t surface)
 {
-	return kread_ptr(surface + koffsetof(IOSurface, rangeCount));
+	return kread32(surface + koffsetof(IOSurface, rangeCount));
 }
 
 void IOSurface_set_rangeCount(uint64_t surface, uint32_t rangeCount)

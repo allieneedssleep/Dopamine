@@ -125,38 +125,26 @@ int trustcache_list_insert(uint64_t tcToInsert)
 {
 	if (!tcToInsert) return -1;
 
+	if (ksymbol(SPTMArgs)) {
+		// On SPTM/TXM devices the trustcache list heads and nodes are TXM
+		// frames. XNU can read them but cannot write them, so linking a node
+		// would fault the kernel. Refuse instead of writing to TXM memory.
+		uint64_t listHead = _trustcache_list_get_start();
+		_trustcache_progress("APP tc link refused: TXM owns trustcache list head=0x%llx node=0x%llx",
+			(unsigned long long)listHead, (unsigned long long)tcToInsert);
+		return -1;
+	}
+
 	// Without a reachable trust cache chain there is nothing that can be
 	// linked to; refuse instead of writing through a NULL link.
-	if (_trustcache_list_get_start() == 0) return -1;
+	uint64_t previousStartTC = _trustcache_list_get_start();
+	if (previousStartTC == 0) return -1;
 
-	if (ksymbol(SPTMArgs)) {
-		// On SPTM/TXM devices, our allocations are read-only by TXM so it cannot write to the prevptr field 
-		// Since TXM will only add trust caches to the start of the list, we simply add ours to the end
-		// We avoid a panic when loading a new trustcache, since we guarantee the first trustcache in the list is always writable
-
-		__block uint64_t lastTC = 0;
-		_trustcache_list_enumerate(^(uint64_t tcKaddr, bool *stop) {
-			lastTC = tcKaddr;
-		});
-		if (lastTC == 0) return -1;
-
-		if (koffsetof(trustcache, prevptr)) {
-			kwrite64(tcToInsert + koffsetof(trustcache, prevptr), lastTC);
-		}
-		if (kwrite64(lastTC + koffsetof(trustcache, nextptr), tcToInsert) != 0) return -1;
-		uint64_t readBack = 0;
-		if (!_trustcache_read64(lastTC + koffsetof(trustcache, nextptr), &readBack) || readBack != tcToInsert) {
-			return -1;
-		}
+	kwrite64(tcToInsert + koffsetof(trustcache, nextptr), previousStartTC);
+	if (koffsetof(trustcache, prevptr)) {
+		kwrite64(previousStartTC + koffsetof(trustcache, prevptr), tcToInsert);
 	}
-	else {
-		uint64_t previousStartTC = _trustcache_list_get_start();
-		kwrite64(tcToInsert + koffsetof(trustcache, nextptr), previousStartTC);
-		if (koffsetof(trustcache, prevptr)) {
-			kwrite64(previousStartTC + koffsetof(trustcache, prevptr), tcToInsert);
-		}
-		_trustcache_list_set_start(tcToInsert);
-	}
+	_trustcache_list_set_start(tcToInsert);
 
 	return 0;
 }
